@@ -357,6 +357,24 @@ route once per run:
 
 New checks and the two modes: in `baseline` mode, a check that main's numbers were never measured with (`request-id` and `error-code` arrived in 1.20.0) only warns until main runs it; in `new` mode (a new repository, absolute rule) it fails from the first run, so a new repository updating the kit adds the id to its writes in the same pull request. Locally (`KIT_INTERACTION_ENFORCE=throw`, the default) the new checks already fail the test, even in a `baseline` repository: the warning-only grace is for the CI gate. The id goes on writes to any host: a write to another origin (a presigned upload URL, a third-party API) must allow the `x-request-id` header in its CORS rules, or be listed in `exclude`.
 
+Browser: by default the pinned Playwright installs its Chromium when the
+runner has none that matches, which downloads it. Where no browser may be
+downloaded (a self-hosted runner with a browser in its image), pass
+`browser: system`: on any runner that is not GitHub-hosted the action installs
+no browser and fails unless `CHROME_PATH` is the absolute path of an
+executable. `npm ci` for the interaction package still runs.
+On GitHub-hosted runners it behaves as the default. The repository's Playwright
+config then has to use that browser:
+
+```js
+use: { launchOptions: process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : {} },
+```
+
+An installed browser older or newer than the pinned Playwright's is not a
+supported pair: prove the checks still fail on a bad case before relying on it.
+On a pull request the action reads main's numbers with `gh`, so the job that
+runs it needs `contents: read` and `actions: read`, nothing else.
+
 Server side, a contract test per write route:
 
 ```js
@@ -416,6 +434,6 @@ python3 ../web-quality-kit/scripts/web_health.py compare - /tmp/health/health.js
 
 `tests/test_site_rules.py` (a good built site has no case; a bad one has each cache, font and image problem caught by its own rule; exceptions hide only their files; absolute fails on any case, baseline on new ones), `tests/test_budget.py` (stricter limits apply, a looser one without a registered exception and an expired exception are errors, a desktop or fast-network report is an error; absolute fails over the limit, baseline only when worse or new), `tests/test_web_health.py` (each gate fails when worse, old cases only warn, the baseline never fails), `tests/test_timeouts.py` (every short fixed limit caught, a bare repository in the tree runs nothing, the helpers keep 30 s in CI only, the panel only warns), `tests/test_data_guard.py` (bad case caught, good case passes, no value in the output) and `tests/test_server_queries.py` (an example server with an N+1 in a loop, a batch built per row, a list route without the test and a missing index is caught; the good one with JOIN/IN and an index passes; the query headers never leave localhost and carry no SQL in production logs; the baseline only shrinks; lists without pagination and fetch calls without a time limit are caught) and `tests/test_pr_description.py` (lint copy equals the central one, the comment shows each check's real result, every panel metric is explained, create/update/skip on a fake API) and `tests/test_collect.sh` (every tool finds the problem planted in `tests/cases/site`; a heavy page fails the budget with a real Lighthouse run and the light one passes). They run in `.github/workflows/check.yml`.
 
-Interaction: `tests/test_interaction.sh` runs a demo app (`tests/interaction/demo`) with one good page and one bad page per rule, in both passes, and checks that each bad page is caught by its own rule and the good pages pass; `tests/test_interaction_gate.py` proves the route scan, the coverage and new vs baseline (job `interaction`).
+Interaction: `tests/test_interaction.sh` runs a demo app (`tests/interaction/demo`) with one good page and one bad page per rule, in both passes, and checks that each bad page is caught by its own rule and the good pages pass; `tests/test_interaction_browser.sh` proves that `browser: system` on a self-hosted runner installs no browser and fails without an executable `CHROME_PATH`; `tests/test_interaction_gate.py` proves the route scan, the coverage and new vs baseline (job `interaction`).
 
 The test cases in `tests/cases/` contain made-up personal data on purpose (the bad cases the guard must catch).

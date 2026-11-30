@@ -13,6 +13,7 @@
 #       working-directory: e2e
 #       server-dirs: api/src
 #       mode: baseline        # existing repo: what main has only warns
+#       browser: system       # self-hosted: only CHROME_PATH, no browser download
 name: Web interaction checks
 description: Busy state, double tap, no early success, error and retry, uploads, idempotent server, for every action that saves data.
 
@@ -23,6 +24,9 @@ inputs:
   config:
     description: Playwright config file, relative to working-directory.
     default: playwright.config.mjs
+  browser:
+    description: '"playwright" = the pinned Playwright installs its Chromium when the runner has none; "system" = on a self-hosted runner use only CHROME_PATH (fail without it) and download no browser.'
+    default: playwright
   server-dirs:
     description: Server code folders to scan for write routes, space separated (relative to the repository root).
     default: ""
@@ -56,18 +60,11 @@ runs:
     - name: Browser
       shell: bash
       env:
+        KIT: ${{ github.action_path }}/../..
         PW: ${{ github.action_path }}/../../interaction/node_modules/.bin/playwright
-      run: |
-        # Uses the image's browsers (PLAYWRIGHT_BROWSERS_PATH) when they match
-        # this Playwright; otherwise downloads Chromium once to the tool cache.
-        if "$PW" install chromium >/dev/null 2>&1; then exit 0; fi
-        dir="${RUNNER_TOOL_CACHE:-$RUNNER_TEMP}/ms-playwright"
-        echo "PLAYWRIGHT_BROWSERS_PATH=$dir" >> "$GITHUB_ENV"
-        if [[ "${RUNNER_ENVIRONMENT:-}" == "github-hosted" ]]; then
-          PLAYWRIGHT_BROWSERS_PATH="$dir" "$PW" install --with-deps chromium
-        else
-          PLAYWRIGHT_BROWSERS_PATH="$dir" "$PW" install chromium
-        fi
+        BROWSER_MODE: ${{ inputs.browser }}
+        RUNNER_KIND: ${{ runner.environment }}
+      run: bash "$KIT/scripts/interaction_browser.sh"
 
     - name: End-to-end tests under the checks
       id: e2e
