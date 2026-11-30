@@ -8,6 +8,8 @@ demo="$here/interaction"
 out="$(mktemp -d)"
 trap 'rm -rf "$out" "$demo/node_modules"' EXIT
 
+bash "$here/test_interaction_browser.sh"
+
 (cd "$kit/interaction" && npm ci --ignore-scripts --no-fund --no-audit --loglevel=error)
 mkdir -p "$demo/node_modules"
 ln -sfn "$kit/interaction" "$demo/node_modules/web-quality-kit-interaction"
