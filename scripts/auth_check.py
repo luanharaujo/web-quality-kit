@@ -43,6 +43,14 @@ repository): the findings listed in "baseline" are tolerated and the list may
 only shrink (web_health.py compares it with main). It is meant for repositories
 that existed before the policy; which ones is decided outside this kit.
 
+Delegated login ("login": "delegated"): the login lives in another repository
+("delegated_to", owner/name) and this one only confirms who is already in.
+"step_up" lists the files that may call navigator.credentials.get; any other
+sign of a login of its own fails (A0). The whole repository is read, and the
+settings of a login of its own are errors. Needs the `login:delegated`
+exception; web_health.py fails a step-up file or a delegated_to that main did
+not have without a new entry.
+
 The route handler is found by the path literal in the source (to the next
 route, 80 lines at most) or by "handler": "file:function". D1 use through a
 helper is invisible to it: list the helpers in "d1_calls".
@@ -90,6 +98,20 @@ DETECT = [
     ("login route", re.compile(r"""['"`]/(?:api/)?(?:login|entrar|signin|cadastro|signup|register)(?:/[\w/:-]*)?['"`]""")),
     ("password field", re.compile(r"""<input[^>]+type\s*=\s*['"]?password|\bname\s*=\s*['"](?:password|senha)['"]|\bSecureField\b""", re.I)),
 ]
+# A delegated login: any of these is a login of the repository's own.
+PASSKEY_ACCESS = re.compile(r"""\bnavigator\s*\??\.\s*credentials\b|\.\s*credentials\s*\??\.\s*(?:get|create|store)\b|"""
+                            r"""\bnavigator\s*(?:\?\.)?\s*\[\s*['"`]credentials['"`]|"""
+                            r"""\bcredentials\b[^;\n{}]{0,60}\}\s*=\s*(?:(?:window|globalThis)\.)?navigator\b""")
+PASSKEY_GET = re.compile(r"(?:navigator\s*\??)?\.\s*credentials\s*\??\.\s*get\s*\(")
+# `!navigator.credentials)`: asking whether the browser has it uses nothing.
+PASSKEY_TEST_AFTER = re.compile(r"\s*(?:\)|\|\||&&)")
+PASSKEY_OWN = re.compile(r"@simplewebauthn|\b(?:generate(?:Registration|Authentication)Options|"
+                         r"verify(?:Registration|Authentication)Response|parseCreationOptionsFromJSON)\b")
+PASSWORD_SET = re.compile(r"""(?:\btype\s*[:=]\s*|setAttribute\(\s*['"]type['"]\s*,\s*)['"`]password['"`]""", re.I)
+REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
+STEP_UP_PATH = re.compile(r"[A-Za-z0-9_@][A-Za-z0-9_@.-]*(?:/[A-Za-z0-9_@.\[\]-]+)*")
+# Settings of a login of the repository's own: a delegated one takes none.
+NOT_DELEGATED = ("routes", "source", "ignore_paths", "d1_calls", "baseline", "password_exception", "methods", "server", "seed")
 # Paths that look like login routes in the source; each must be declared.
 ROUTE_LIT = re.compile(r"""['"`](/(?:api/)?(?:login|entrar|signin|cadastro|signup|register|pair)(?:/[\w/:-]*)?)['"`]""")
 
@@ -655,7 +677,8 @@ def shape_errors(cfg):
     def texts(v):
         return isinstance(v, list) and all(isinstance(x, str) for x in v)
 
-    for key in ("methods", "source", "ignore_paths", "d1_calls", "baseline"):
+    need("delegated_to" not in cfg or isinstance(cfg["delegated_to"], str), "delegated_to", "a string")
+    for key in ("methods", "source", "ignore_paths", "d1_calls", "baseline", "step_up"):
         need(key not in cfg or texts(cfg[key]), key, "a list of strings")
     need(isinstance(cfg.get("exceptions", []), list), "exceptions", "a list")
     for key in ("server", "turnstile", "password_exception"):
@@ -681,6 +704,55 @@ def shape_errors(cfg):
             for key in ("memory_kib", "iterations", "parallelism", "N", "r", "p", "cost"):
                 need(key not in params or isinstance(params[key], int), f"password_exception.params.{key}", "a number")
     return errs
+
+
+def delegated(cfg):
+    return cfg.get("login") == "delegated"
+
+
+def delegated_errors(cfg, root):
+    errs = []
+    if not REPO_NAME.fullmatch(cfg.get("delegated_to") or ""):
+        errs.append("delegated_to must name the repository that holds the login (owner/name)")
+    errs += [f"{k} does not go with \"login\": \"delegated\"" for k in NOT_DELEGATED if k in cfg]
+    if cfg.get("mode", "absolute") != "absolute":
+        errs.append("a delegated login has no baseline: remove mode or use \"absolute\"")
+    for f in cfg.get("step_up") or []:
+        if not STEP_UP_PATH.fullmatch(f) or ".." in f.split("/") or not os.path.isfile(os.path.join(root, f)):
+            errs.append(f"step_up: '{f}' must be the path of a file in the repository")
+    return errs
+
+
+def check_delegated(cfg, root, srcs, fnd):
+    """Only navigator.credentials.get in a step_up file is not a login of its own."""
+    step_up = set(cfg.get("step_up") or [])
+    for p in srcs:
+        rel = os.path.relpath(p, root)
+        text = code(p)
+
+        def add(kind, pos):
+            fnd.add("A0", f"own-login:{kind}:{rel}", f"{rel}:{text.count(chr(10), 0, pos) + 1}",
+                    f"the login is declared as delegated, but this is a login of its own ({kind}); "
+                    "only navigator.credentials.get in a step_up file is allowed")
+
+        for m in PASSKEY_ACCESS.finditer(text):
+            if text[:m.start()].rstrip().endswith("!") and PASSKEY_TEST_AFTER.match(text, m.end()):
+                continue
+            at = m.start()
+            if rel in step_up and PASSKEY_GET.match(text, at):
+                continue
+            add("passkey", at)
+        found = [("passkey library or registration", PASSKEY_OWN.search(text)),
+                 ("password", PASSWORD_USE.search(text) or PASSWORD_SET.search(text)
+                  or (p.endswith(".sql") and PASSWORD_COLUMN.search(text))),
+                 ("login route", None if p.endswith(".sql") else ROUTE_LIT.search(text))]
+        found += [(what, rx.search(text)) for what, rx in DETECT if what != "passkey"]
+        done = set()
+        for kind, m in found:
+            kind = "password" if kind == "password field" else kind
+            if m and kind not in done:
+                done.add(kind)
+                add(kind, m.start())
 
 
 def check_config(cfg):
@@ -721,6 +793,12 @@ def static(cfg, root, declared):
         if hits:
             fnd.add("A0", "undeclared", hits[0][1], f"\"login\": false but a login was found ({hits[0][0]}); a page or a call "
                     "to another service goes in ignore_paths, with its exception")
+        return fnd.items, errors, srcs
+    if delegated(cfg):
+        errors = delegated_errors(cfg, root)
+        # `source` is refused above; the whole repository is read either way.
+        srcs = source_files({}, root)
+        check_delegated(cfg if not errors else {}, root, srcs, fnd)
         return fnd.items, errors, srcs
     errors = check_config(cfg)
     errors += [f"source folder '{f}' does not exist" for f in cfg.get("source") or []
@@ -1043,6 +1121,8 @@ def escapes(cfg):
     out = []
     if cfg.get("login") is False:
         out.append("login:false")
+    if delegated(cfg):
+        out.append("login:delegated")
     for r in cfg.get("routes") or []:
         if r.get("public") is False:
             out.append(f"public:false:{r.get('route')}")
@@ -1088,7 +1168,8 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
     exc = exception_entries(cfg, errors) if declared else []
     exc_ids = [e["hatch"] for e in exc]
     esc = escapes(cfg) if declared else []
-    if declared and cfg.get("login") is not False and not errors:
+    own = cfg.get("login") is not False and not delegated(cfg)  # a login served here
+    if declared and own and not errors:
         if run_dynamic is False and repo and repo != KIT_REPO:
             esc.append("auth-dynamic:false")
         esc += [f"no_dynamic:{r['route']}" for r in cfg["routes"] if not (cfg.get("server") and r.get("body"))]
@@ -1099,7 +1180,7 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
             findings.append({"rule": "A0", "id": f"A0:escape:{e}", "where": "workflow" if e.startswith("auth-") else ".quality/auth.json",
                              "msg": f"`{e}` weakens the login check: register it in `exceptions` (hatch, reason, approved_by, date) or remove it"})
     dyn = []
-    if declared and not errors and cfg.get("login") is not False and run_dynamic:
+    if declared and not errors and own and run_dynamic:
         dyn, derr = dynamic(cfg, root)
         errors += derr
     for d in dyn:
@@ -1111,7 +1192,11 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
     tolerated = [f for f in findings if mode == "baseline" and f["id"] in baseline
                  and not f["id"].startswith("A0:escape:")]
     failing = [f for f in findings if f not in tolerated]
-    return {"declared": declared, "mode": mode, "errors": errors, "findings": failing,
+    extra = {}
+    if declared and delegated(cfg) and REPO_NAME.fullmatch(cfg.get("delegated_to") or ""):
+        extra = {"delegated_to": cfg["delegated_to"],
+                 "step_up": [f for f in cfg.get("step_up") or [] if STEP_UP_PATH.fullmatch(f)]}
+    return {**extra, "declared": declared, "mode": mode, "errors": errors, "findings": failing,
             "tolerated": tolerated, "baseline": baseline, "checks": dyn,
             "login": bool(declared and cfg.get("login") is not False) or bool(findings),
             "escapes": esc, "exceptions": exc, "exception_ids": exc_ids,

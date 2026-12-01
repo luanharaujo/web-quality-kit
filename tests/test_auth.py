@@ -510,6 +510,91 @@ shutil.rmtree(os.path.join(site, "src"))
 subprocess.run(["git", "-C", site, "add", "-f", "_site"], check=True)
 check("a committed _site is read", ids(run(site, {}, declared=False)) == {"A0:undeclared"})
 
+# --- delegated login: only the step-up passkey in the listed files ----------------------
+STEP = ('if (!o || !navigator.credentials) return;\n'
+        'navigator.credentials.get({ publicKey: o }).then(send);\n'
+        'fetch("_passkey/verify", { method: "POST", credentials: "same-origin" });\n')
+DELEG = {"login": "delegated", "delegated_to": "someone/portal", "step_up": ["web/approve.js"],
+         "exceptions": [exception_of("login:delegated")]}
+
+
+def delegated_app(extra=None, name="src/index.js"):
+    d = tempfile.mkdtemp()
+    put(d, "web/approve.js", STEP)
+    put(d, "src/index.js", 'export default { fetch: () => new Response("", { status: 404 }) };\n')
+    if extra:
+        put(d, name, extra)
+    return d
+
+
+app = delegated_app()
+dl = ac.check(copy.deepcopy(DELEG), app, True, True, "someone/tab")
+check("delegated: only credentials.get in a step_up file passes, with no routes or server",
+      dl["findings"] == [] and dl["errors"] == [] and dl["checks"] == [] and dl["login"], dl)
+check("delegated: the hatch is the only switch", dl["escapes"] == ["login:delegated"], dl["escapes"])
+r = run(app, dict(DELEG, exceptions=[]))
+check("delegated: without the exception it fails", ids(r) == {"A0:escape:login:delegated"}, r["findings"])
+
+for what, text, kind in [
+        ("get outside step_up", "navigator.credentials.get({ publicKey: o });", "passkey"),
+        ("an alias of navigator.credentials", "const c = navigator.credentials; c.create(o);", "passkey"),
+        ("destructuring", "const { credentials } = navigator;", "passkey"),
+        ("bracket access", 'navigator["credentials"].get(o);', "passkey"),
+        ("optional create", "navigator.credentials?.create(o);", "passkey"),
+        ("a passkey library", 'import x from "@simplewebauthn/server";', "passkey library or registration"),
+        ("a /login route", 'if (p === "/login") return signIn();', "login route"),
+        ("a sign-up route", 'app.post("/api/signup", h);', "login route"),
+        ("a password input", "const h = '<input type=password>';", "password"),
+        ("a password input made in code", 'field.type = "password";', "password"),
+        ("a password hash", "await bcrypt.compare(a, b);", "password"),
+        ("a login-code table", 'db.prepare("SELECT 1 FROM login_codes");', "login code")]:
+    r = run(delegated_app(text + "\n"), copy.deepcopy(DELEG))
+    check(f"delegated: caught: {what}", f"A0:own-login:{kind}:src/index.js" in ids(r), r["findings"])
+for what, text in [("create", "navigator.credentials.create({ publicKey: o });"),
+                   ("an alias", "const c = navigator.credentials;"),
+                   ("create under a ! test", "!navigator.credentials.create(o);"),
+                   ("a login route", 'fetch("/login");')]:
+    r = run(delegated_app(STEP + text + "\n", "web/approve.js"), copy.deepcopy(DELEG))
+    check(f"delegated: {what} in a step_up file fails", r["findings"] != [], r)
+r = run(delegated_app("// navigator.credentials.create(o)\n"), copy.deepcopy(DELEG))
+check("delegated: commented-out code is not a login", r["findings"] == [], r["findings"])
+rc, out = panel(run(delegated_app("navigator.credentials.create(o);\n"), copy.deepcopy(DELEG)))
+check("delegated: an own login turns the panel red", rc == 1 and "🔴" in out, out)
+
+for what, change in [("no delegated_to", {"delegated_to": ""}),
+                     ("delegated_to that is not owner/name", {"delegated_to": "the portal`<b>"}),
+                     ("a step_up file that does not exist", {"step_up": ["web/gone.js"]}),
+                     ("a step_up folder", {"step_up": ["web"]}),
+                     ("a step_up path outside", {"step_up": ["../x.js"]}),
+                     ("routes", {"routes": []}), ("source", {"source": ["web"]}),
+                     ("ignore_paths", {"ignore_paths": ["/login"]}), ("a baseline", {"mode": "baseline"}),
+                     ("step_up written as text", {"step_up": "web/approve.js"})]:
+    r = run(delegated_app(), dict(copy.deepcopy(DELEG), **change))
+    rc, out = panel(r)
+    check(f"delegated: {what} is an error", r["errors"] != [] and rc == 1, r)
+
+rc, out = panel(dl)
+check("delegated: the panel names the repository and the hatch",
+      rc == 0 and "someone/portal" in out and "login:delegated" in out and "web/approve.js" in out
+      and "all checked" not in out, out)
+rc, out = panel(dl, dl)
+check("delegated: unchanged against main passes", rc == 0 and "🔴" not in out, out)
+more = dict(dl, step_up=["web/approve.js", "web/other.js"])
+rc, out = panel(more, dl)
+check("delegated: a new step_up file against main fails", rc == 1 and "step_up_added:web/other.js" in out, out)
+ok_ids = dl["exception_ids"] + ["step_up_added:web/other.js"]
+rc, out = panel(dict(more, exception_ids=ok_ids), dl)
+check("delegated: a new step_up file with a new exception passes", rc == 0, out)
+rc, out = panel(dict(more, exception_ids=ok_ids), dict(dl, exception_ids=ok_ids))
+check("delegated: an exception main already had does not cover it", rc == 1, out)
+moved = dict(dl, delegated_to="someone/other")
+rc, out = panel(moved, dl)
+check("delegated: another delegated_to against main fails", rc == 1 and "delegated_to:someone/other" in out, out)
+rc, out = panel(dict(moved, exception_ids=dl["exception_ids"] + ["delegated_to:someone/other"]), dl)
+check("delegated: another delegated_to with a new exception passes", rc == 0, out)
+rc, out = panel(dl, good)
+check("delegated: routes main had and this drops fail", rc == 1 and "route_removed:POST /signup" in out, out)
+
 # --- the policy is the policy: Cloudflare's public test secrets ----------------------
 check("test secrets are Cloudflare's public ones",
       ac.TURNSTILE_TEST == {"pass": "1x0000000000000000000000000000000AA", "fail": "2x0000000000000000000000000000000AA",
