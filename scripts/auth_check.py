@@ -75,6 +75,9 @@ from urllib.parse import parse_qs
 from server_run import ci_floor
 
 SRC_EXT = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".sql", ".py", ".swift"}
+# A delegated login has no server check behind it: it also reads these and the
+# maintenance scripts.
+DELEGATED_EXT = SRC_EXT | {".mts", ".cts", ".vue", ".svelte", ".astro"}
 SKIP_DIRS = {"node_modules", ".git", "dist", "build", ".deploy", ".wrangler", "coverage", ".quality", "tests", "test",
              "__tests__", "docs"}
 # Tests and maintenance scripts are not the app that serves the login.
@@ -100,13 +103,15 @@ DETECT = [
 ]
 # A delegated login: any of these is a login of the repository's own.
 PASSKEY_ACCESS = re.compile(r"""\bnavigator\s*\??\.\s*credentials\b|\.\s*credentials\s*\??\.\s*(?:get|create|store)\b|"""
-                            r"""\bnavigator\s*(?:\?\.)?\s*\[\s*['"`]credentials['"`]|\.\s*credentials\s*(?:\?\.)?\s*\[|"""
-                            r"""\bcredentials\b[^;\n{}]{0,60}\}\s*=\s*(?:(?:window|globalThis)\.)?navigator\b""")
+                            r"""\bnavigator\s*(?:\?\.)?\s*\[\s*['"`]credentials['"`]|"""
+                            r"""\.\s*credentials\s*(?:\?\.)?\s*\[\s*['"`](?:create|get|store)['"`]|"""
+                            r"""\bcredentials\b[^;\n{}]{0,60}\}\s*=\s*(?:\w+\s*\??\.\s*)*navigator\b""")
 PASSKEY_GET = re.compile(r"(?:navigator\s*\??)?\.\s*credentials\s*\??\.\s*get\s*\(")
-# `!navigator.credentials)`: asking whether the browser has it uses nothing.
-PASSKEY_TEST_BEFORE = re.compile(r"!\s*(?:(?:window|globalThis)\s*\.\s*)?\Z")
+# `!navigator.credentials)` or `if (navigator.credentials)`: asking whether the browser has it uses nothing.
+PASSKEY_TEST_BEFORE = re.compile(r"(?:!|\bif\s*\()\s*(?:(?:window|globalThis|self)\s*\.\s*)?\Z")
 PASSKEY_TEST_AFTER = re.compile(r"\s*(?:[);,]|\?(?!\.)|\|\||&&|\Z)")
-PASSKEY_OWN = re.compile(r"@simplewebauthn|\b(?:generate(?:Registration|Authentication)Options|"
+PASSKEY_OWN = re.compile(r"@simplewebauthn|webauthn-json|@passwordless-id/webauthn|@hexagon/webauthn|@oslojs/webauthn|"
+                         r"\b(?:generate(?:Registration|Authentication)Options|"
                          r"verify(?:Registration|Authentication)Response|parseCreationOptionsFromJSON)\b")
 PASSWORD_SET = re.compile(r"""(?:\btype\s*[:=]\s*|setAttribute\(\s*['"]type['"]\s*,\s*)['"`]password['"`]""", re.I)
 REPO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
@@ -148,7 +153,7 @@ def assembled_site(root):
     return r.returncode == 0 and not r.stdout.strip()
 
 
-def files(root, only=None):
+def files(root, only=None, everything=False):
     out = []
     base = os.path.join(root, only) if only else root
     if os.path.isfile(base):
@@ -159,9 +164,9 @@ def files(root, only=None):
         for fn in fns:
             p = os.path.join(dp, fn)
             rel = os.path.relpath(p, root)
-            if os.path.splitext(fn)[1] in SRC_EXT and not TEST_FILE.search("/" + rel) \
+            if os.path.splitext(fn)[1] in (DELEGATED_EXT if everything else SRC_EXT) and not TEST_FILE.search("/" + rel) \
                     and os.path.isfile(p) and os.path.getsize(p) <= MAX_BYTES \
-                    and (not MAINTENANCE.search("/" + rel) or SERVES.search(read(p))):
+                    and (everything or not MAINTENANCE.search("/" + rel) or SERVES.search(read(p))):
                 out.append(p)
     return sorted(out)
 
@@ -799,7 +804,7 @@ def static(cfg, root, declared):
     if delegated(cfg):
         errors = delegated_errors(cfg, root)
         # `source` is refused above; the whole repository is read either way.
-        srcs = source_files({}, root)
+        srcs = files(root, everything=True)
         check_delegated(cfg if not errors else {}, root, srcs, fnd)
         return fnd.items, errors, srcs
     errors = check_config(cfg)
@@ -1169,6 +1174,8 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
                 "exception_ids": [], "routes": [], "notes": notes}
     exc = exception_entries(cfg, errors) if declared else []
     exc_ids = [e["hatch"] for e in exc]
+    if declared and delegated(cfg) and repo and (cfg.get("delegated_to") or "").lower() == repo.lower():
+        errors.append("delegated_to must name another repository, not this one")
     esc = escapes(cfg) if declared else []
     own = cfg.get("login") is not False and not delegated(cfg)  # a login served here
     if declared and own and not errors:
