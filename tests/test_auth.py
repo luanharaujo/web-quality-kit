@@ -543,6 +543,8 @@ for what, text, kind in [
         ("optional create", "navigator.credentials?.create(o);", "passkey"),
         ("bracket access through an alias", 'const n = navigator; n.credentials["create"](o);', "passkey"),
         ("a passkey library", 'import x from "@simplewebauthn/server";', "passkey library or registration"),
+        ("another passkey library", 'import { create } from "@github/webauthn-json";', "passkey library or registration"),
+        ("destructuring from self.navigator", "const { credentials: c } = self.navigator;", "passkey"),
         ("a /login route", 'if (p === "/login") return signIn();', "login route"),
         ("a sign-up route", 'app.post("/api/signup", h);', "login route"),
         ("a password input", "const h = '<input type=password>';", "password"),
@@ -557,7 +559,15 @@ for what, text in [("create", "navigator.credentials.create({ publicKey: o });")
                    ("a login route", 'fetch("/login");')]:
     r = run(delegated_app(STEP + text + "\n", "web/approve.js"), copy.deepcopy(DELEG))
     check(f"delegated: {what} in a step_up file fails", r["findings"] != [], r)
-for text in ("if (!window.navigator.credentials) off();", "const has = !!navigator.credentials;"):
+for name in ("web/scripts/a.js", "ops/a.js", "web/a.vue", "src/a.mts"):
+    r = run(delegated_app("navigator.credentials.create(o);\n", name), copy.deepcopy(DELEG))
+    check(f"delegated: {name} is read", f"A0:own-login:passkey:{name}" in ids(r), r["findings"])
+r = ac.check(copy.deepcopy(DELEG), app, True, True, "Someone/Portal")
+check("delegated: delegating to itself is an error", r["errors"] != [], r)
+rc, out = panel(run(delegated_app("navigator.credentials.create(o);\n"), copy.deepcopy(DELEG)))
+check("delegated: an own login never shows as none", "no login of its own" not in out, out)
+for text in ("if (!window.navigator.credentials) off();", "const has = !!navigator.credentials;",
+             "if (navigator.credentials) on();", "const first = body.credentials[0];"):
     r = run(delegated_app(text + "\n"), copy.deepcopy(DELEG))
     check(f"delegated: an existence test passes: {text}", r["findings"] == [], r["findings"])
 r = run(delegated_app("// navigator.credentials.create(o)\n"), copy.deepcopy(DELEG))
@@ -610,6 +620,11 @@ check("delegated: switching to login: false fails", rc == 1 and "delegation_remo
 off = run(bare, {"login": False, "exceptions": [exception_of(h) for h in ("login:false", "delegation_removed")]})
 rc, out = panel(off, dl)
 check("delegated: dropping it with a new exception passes", rc == 0, out)
+fake = run(bare, {"login": False, "routes": [{"route": "POST /x"}], "exceptions": [exception_of("login:false")]})
+rc, out = panel(fake, dl)
+check("delegated: login: false with routes still counts as dropping it", rc == 1 and "delegation_removed" in out, out)
+rc, out = panel(dict(good, mode="baseline"), dl)
+check("delegated: turning into a baseline login fails", rc == 1 and "mode:baseline" in out, out)
 rc, out = panel(good, dl)
 check("delegated: becoming a login with its routes passes", rc == 0 and "delegation_removed" not in out, out)
 

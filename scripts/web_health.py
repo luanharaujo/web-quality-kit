@@ -602,9 +602,10 @@ def auth_rows(x, bx, row, details):
         if bx.get("routes") and not all(covered(o) for o in before_src):
             weaker.append("source_narrowed")
         weaker += [f"d1_calls_removed:{c}" for c in bx.get("d1_calls") or [] if c not in (x.get("d1_calls") or [])]
-        if bx.get("routes") and bx.get("mode") == "absolute" and x.get("mode") == "baseline":
+        if (bx.get("routes") or bx.get("delegated_to")) and bx.get("mode") == "absolute" and x.get("mode") == "baseline":
             weaker.append("mode:baseline")
-        if bx.get("delegated_to") and not x.get("delegated_to") and not x.get("routes"):
+        own = x.get("routes") and "login:false" not in (x.get("escapes") or [])
+        if bx.get("delegated_to") and not x.get("delegated_to") and not own:
             # Dropping the declaration would let a login of its own in unseen;
             # declaring the routes of one is the only silent way out.
             weaker.append("delegation_removed")
@@ -625,7 +626,7 @@ def auth_rows(x, bx, row, details):
         hard.append("login check weaker than main")
         details += [f"<details open><summary>{T('Login: check weaker than main')}</summary>", ""]
         details += [f"- 🔴 `{w}`" for w in weaker] + ["", "</details>", ""]
-    if x.get("delegated_to"):
+    if x.get("delegated_to") and not x["errors"] and not any(f["id"].startswith("A0:own-login") for f in x["findings"]):
         row(True, True, T("Login: delegated"), T("to {repo}").format(repo=x["delegated_to"]), T("no login of its own"), "—")
     if x.get("exceptions"):
         row(True, True, T("Login: active exceptions"), str(len(x["exceptions"])), T("listed below"), "—")
