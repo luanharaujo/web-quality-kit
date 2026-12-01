@@ -604,6 +604,11 @@ def auth_rows(x, bx, row, details):
         weaker += [f"d1_calls_removed:{c}" for c in bx.get("d1_calls") or [] if c not in (x.get("d1_calls") or [])]
         if bx.get("routes") and bx.get("mode") == "absolute" and x.get("mode") == "baseline":
             weaker.append("mode:baseline")
+        if bx.get("delegated_to") and not x.get("delegated_to") and not x.get("routes"):
+            # Dropping the declaration would let a login of its own in unseen;
+            # declaring the routes of one is the only silent way out.
+            weaker.append("delegation_removed")
+            excepted -= {w for w in ("delegation_removed",) if w in (bx.get("exception_ids") or [])}
         if bx.get("delegated_to"):
             # A new step-up file or another login repository needs an entry
             # that main did not have: an old one never covers it.
@@ -834,7 +839,8 @@ def compare(a):
 
     login_hard = []
     if "auth" in head and (head["auth"]["login"] or head["auth"].get("exceptions")
-                           or (base.get("auth") or {}).get("routes")):
+                           or (base.get("auth") or {}).get("routes")
+                           or (base.get("auth") or {}).get("delegated_to")):
         hard = login_hard = auth_rows(head["auth"], base.get("auth"), row, details)
         failed += hard
         hard_failed += hard

@@ -541,6 +541,7 @@ for what, text, kind in [
         ("destructuring", "const { credentials } = navigator;", "passkey"),
         ("bracket access", 'navigator["credentials"].get(o);', "passkey"),
         ("optional create", "navigator.credentials?.create(o);", "passkey"),
+        ("bracket access through an alias", 'const n = navigator; n.credentials["create"](o);', "passkey"),
         ("a passkey library", 'import x from "@simplewebauthn/server";', "passkey library or registration"),
         ("a /login route", 'if (p === "/login") return signIn();', "login route"),
         ("a sign-up route", 'app.post("/api/signup", h);', "login route"),
@@ -556,6 +557,9 @@ for what, text in [("create", "navigator.credentials.create({ publicKey: o });")
                    ("a login route", 'fetch("/login");')]:
     r = run(delegated_app(STEP + text + "\n", "web/approve.js"), copy.deepcopy(DELEG))
     check(f"delegated: {what} in a step_up file fails", r["findings"] != [], r)
+for text in ("if (!window.navigator.credentials) off();", "const has = !!navigator.credentials;"):
+    r = run(delegated_app(text + "\n"), copy.deepcopy(DELEG))
+    check(f"delegated: an existence test passes: {text}", r["findings"] == [], r["findings"])
 r = run(delegated_app("// navigator.credentials.create(o)\n"), copy.deepcopy(DELEG))
 check("delegated: commented-out code is not a login", r["findings"] == [], r["findings"])
 rc, out = panel(run(delegated_app("navigator.credentials.create(o);\n"), copy.deepcopy(DELEG)))
@@ -594,6 +598,20 @@ rc, out = panel(dict(moved, exception_ids=dl["exception_ids"] + ["delegated_to:s
 check("delegated: another delegated_to with a new exception passes", rc == 0, out)
 rc, out = panel(dl, good)
 check("delegated: routes main had and this drops fail", rc == 1 and "route_removed:POST /signup" in out, out)
+
+bare = tempfile.mkdtemp()
+put(bare, "index.html", "<h1>tab</h1>")
+gone = run(bare, {}, declared=False)
+rc, out = panel(gone, dl)
+check("delegated: dropping the declaration fails", rc == 1 and "delegation_removed" in out, out)
+off = run(bare, {"login": False, "exceptions": [exception_of("login:false")]})
+rc, out = panel(off, dl)
+check("delegated: switching to login: false fails", rc == 1 and "delegation_removed" in out, out)
+off = run(bare, {"login": False, "exceptions": [exception_of(h) for h in ("login:false", "delegation_removed")]})
+rc, out = panel(off, dl)
+check("delegated: dropping it with a new exception passes", rc == 0, out)
+rc, out = panel(good, dl)
+check("delegated: becoming a login with its routes passes", rc == 0 and "delegation_removed" not in out, out)
 
 # --- the policy is the policy: Cloudflare's public test secrets ----------------------
 check("test secrets are Cloudflare's public ones",

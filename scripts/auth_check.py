@@ -100,11 +100,12 @@ DETECT = [
 ]
 # A delegated login: any of these is a login of the repository's own.
 PASSKEY_ACCESS = re.compile(r"""\bnavigator\s*\??\.\s*credentials\b|\.\s*credentials\s*\??\.\s*(?:get|create|store)\b|"""
-                            r"""\bnavigator\s*(?:\?\.)?\s*\[\s*['"`]credentials['"`]|"""
+                            r"""\bnavigator\s*(?:\?\.)?\s*\[\s*['"`]credentials['"`]|\.\s*credentials\s*(?:\?\.)?\s*\[|"""
                             r"""\bcredentials\b[^;\n{}]{0,60}\}\s*=\s*(?:(?:window|globalThis)\.)?navigator\b""")
 PASSKEY_GET = re.compile(r"(?:navigator\s*\??)?\.\s*credentials\s*\??\.\s*get\s*\(")
 # `!navigator.credentials)`: asking whether the browser has it uses nothing.
-PASSKEY_TEST_AFTER = re.compile(r"\s*(?:\)|\|\||&&)")
+PASSKEY_TEST_BEFORE = re.compile(r"!\s*(?:(?:window|globalThis)\s*\.\s*)?\Z")
+PASSKEY_TEST_AFTER = re.compile(r"\s*(?:[);,]|\?(?!\.)|\|\||&&|\Z)")
 PASSKEY_OWN = re.compile(r"@simplewebauthn|\b(?:generate(?:Registration|Authentication)Options|"
                          r"verify(?:Registration|Authentication)Response|parseCreationOptionsFromJSON)\b")
 PASSWORD_SET = re.compile(r"""(?:\btype\s*[:=]\s*|setAttribute\(\s*['"]type['"]\s*,\s*)['"`]password['"`]""", re.I)
@@ -736,7 +737,8 @@ def check_delegated(cfg, root, srcs, fnd):
                     "only navigator.credentials.get in a step_up file is allowed")
 
         for m in PASSKEY_ACCESS.finditer(text):
-            if text[:m.start()].rstrip().endswith("!") and PASSKEY_TEST_AFTER.match(text, m.end()):
+            if PASSKEY_TEST_BEFORE.search(text, max(0, m.start() - 40), m.start()) \
+                    and PASSKEY_TEST_AFTER.match(text, m.end()):
                 continue
             at = m.start()
             if rel in step_up and PASSKEY_GET.match(text, at):
