@@ -604,6 +604,14 @@ def auth_rows(x, bx, row, details):
         weaker += [f"d1_calls_removed:{c}" for c in bx.get("d1_calls") or [] if c not in (x.get("d1_calls") or [])]
         if bx.get("routes") and bx.get("mode") == "absolute" and x.get("mode") == "baseline":
             weaker.append("mode:baseline")
+        if bx.get("delegated_to"):
+            # A new step-up file or another login repository needs an entry
+            # that main did not have: an old one never covers it.
+            new = [f"step_up_added:{f}" for f in x.get("step_up") or [] if f not in (bx.get("step_up") or [])]
+            if x.get("delegated_to") and x["delegated_to"] != bx["delegated_to"]:
+                new.append(f"delegated_to:{x['delegated_to']}")
+            weaker += new
+            excepted -= {w for w in new if w in (bx.get("exception_ids") or [])}
         # The switch to baseline fails even with the exception every baseline
         # repository carries: a repository never goes back from absolute.
         weaker = [w for w in weaker if w == "mode:baseline" or w not in excepted]
@@ -612,9 +620,15 @@ def auth_rows(x, bx, row, details):
         hard.append("login check weaker than main")
         details += [f"<details open><summary>{T('Login: check weaker than main')}</summary>", ""]
         details += [f"- 🔴 `{w}`" for w in weaker] + ["", "</details>", ""]
+    if x.get("delegated_to"):
+        row(True, True, T("Login: delegated"), T("to {repo}").format(repo=x["delegated_to"]), T("no login of its own"), "—")
     if x.get("exceptions"):
         row(True, True, T("Login: active exceptions"), str(len(x["exceptions"])), T("listed below"), "—")
         details += [f"<details><summary>{T('Login: active exceptions')}</summary>", ""]
+        if x.get("delegated_to"):
+            files = ", ".join(f"`{f}`" for f in x.get("step_up") or []) or "—"
+            details += ["- 🟡 " + T("login delegated to `{repo}`; step-up files: {files}").format(
+                repo=x["delegated_to"], files=files)]
         details += [f"- 🟡 `{e['hatch']}`: {e['reason']} ({e['approved_by']}, {e['date']})" for e in x["exceptions"]]
         details += ["", "</details>", ""]
     for note in x.get("notes") or []:
@@ -641,7 +655,7 @@ def auth_rows(x, bx, row, details):
             details += [f"- 🔴 {T('new in the baseline')}: `{f['id']}`" for f in gr]
             details += [f"- 🟡 `{f['where']}`: {f['msg']} ({T('baseline')})" for f in tol if f not in gr]
             details += ["", "</details>", ""]
-    if not hard and x["login"]:
+    if not hard and x["login"] and not x.get("delegated_to"):
         row(True, False, T("Login (policy A0-A7)"), T("all checked"), T("none failing"), "—")
     return hard
 
