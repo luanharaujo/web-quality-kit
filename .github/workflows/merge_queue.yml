@@ -62,14 +62,18 @@ jobs:
           # PR that changes a workflow). An approved PR that can be rebased now gets it back from this App
           # (it has workflows: write). Once per failure: if the queue itself had turned it on, it stays off.
           # A person turning auto-merge off is respected (no reason code).
+          # Before this App turns auto-merge on (here and for Dependabot below), "approved" also means a person (not
+          # an App) approved the current head: it has "workflows: write", so an App review alone must never be enough.
           rq='query($o:String!,$n:String!,$b:String!){repository(owner:$o,name:$n){pullRequests(states:OPEN,baseRefName:$b,first:50){nodes{
-               number isDraft reviewDecision canBeRebased mergeStateStatus autoMergeRequest{mergeMethod}
+               number isDraft reviewDecision canBeRebased mergeStateStatus headRefOid autoMergeRequest{mergeMethod}
+               latestOpinionatedReviews(first:20,writersOnly:true){nodes{state author{__typename} commit{oid}}}
                timelineItems(last:2,itemTypes:[AUTO_MERGE_DISABLED_EVENT,AUTO_MERGE_ENABLED_EVENT,AUTO_REBASE_ENABLED_EVENT]){nodes{
                  __typename ... on AutoMergeDisabledEvent{reasonCode}
                  ... on AutoMergeEnabledEvent{actor{login}} ... on AutoRebaseEnabledEvent{actor{login}}}}}}}}'
           rearm=$(gh api graphql -f query="$rq" -f o="${REPO%/*}" -f n="${REPO#*/}" -f b="$BASE" --jq '
               .data.repository.pullRequests.nodes[]
               | select(.isDraft|not) | select(.autoMergeRequest|not) | select(.reviewDecision=="APPROVED")
+              | . as $p | select(any(.latestOpinionatedReviews.nodes[]; .state=="APPROVED" and .author.__typename=="User" and .commit.oid==$p.headRefOid))
               | select(.canBeRebased) | select(.mergeStateStatus!="DIRTY")
               | .timelineItems.nodes as $t | select(($t|length) > 0)
               | select($t[-1].__typename=="AutoMergeDisabledEvent")
@@ -78,6 +82,39 @@ jobs:
               | .number') || rearm=""
           for n in $rearm; do
             if gh pr merge "$n" -R "$REPO" --auto --rebase; then echo "Re-armed auto-merge on #$n"; else echo "::warning::could not re-arm #$n"; fi
+          done
+          # Approved Dependabot PR that never had auto-merge: nothing else turns it on (no agent opened it, and the
+          # automation App is refused on PRs that change a workflow). This App turns it on; the ruleset still decides
+          # (no bypass). A PR where auto-merge was ever turned off, or with the "segurar" label, is left alone.
+          dq='query($o:String!,$n:String!,$b:String!){repository(owner:$o,name:$n){pullRequests(states:OPEN,baseRefName:$b,first:50){nodes{
+               number isDraft reviewDecision mergeStateStatus headRefOid autoMergeRequest{mergeMethod} author{__typename login}
+               labels(first:20){nodes{name}} commits(last:1){nodes{commit{statusCheckRollup{state}}}}
+               timelineItems(last:1,itemTypes:[AUTO_MERGE_DISABLED_EVENT]){nodes{__typename}}
+               latestOpinionatedReviews(first:20,writersOnly:true){nodes{state author{__typename} commit{oid}}}}}}}'
+          deplist() {
+            gh api graphql -f query="$dq" -f o="${REPO%/*}" -f n="${REPO#*/}" -f b="$BASE" --jq '
+              .data.repository.pullRequests.nodes[]
+              | select(.author.__typename=="Bot" and .author.login=="dependabot")
+              | select(.isDraft|not) | select(.autoMergeRequest|not) | select(.reviewDecision=="APPROVED")
+              | . as $p | select(any(.latestOpinionatedReviews.nodes[]; .state=="APPROVED" and .author.__typename=="User" and .commit.oid==$p.headRefOid))
+              | select(.mergeStateStatus|IN("CLEAN","BLOCKED","BEHIND","UNKNOWN"))
+              | select((.commits.nodes[0].commit.statusCheckRollup.state // "NONE")|IN("SUCCESS","PENDING","EXPECTED"))
+              | select([.labels.nodes[].name]|index("segurar")|not)
+              | select(.timelineItems.nodes|length == 0)
+              | "\(.number):\(.headRefOid):\(.mergeStateStatus)"'
+          }
+          # GitHub computes mergeStateStatus lazily and no other event may come after the approval: ask again.
+          for i in 1 2 3 4 5 6; do
+            deps=$(deplist) || { echo "::warning::dependabot query failed"; deps=""; break; }
+            case "$deps" in *:UNKNOWN*) sleep 5 ;; *) break ;; esac
+          done
+          # One per run: on a PR that is already clean, "--auto" merges at once. This only spaces the merges out (the
+          # push starts the next run); where the ruleset does not require an up to date branch, nothing retests them
+          # against each other, the same as merging by hand.
+          for d in $deps; do
+            IFS=: read -r n head state <<<"$d"
+            if [ "$state" = UNKNOWN ]; then continue; fi
+            if gh pr merge "$n" -R "$REPO" --auto --rebase --match-head-commit "$head"; then echo "Dependabot #$n: merged or auto-merge on"; break; else echo "::warning::could not turn auto-merge on for #$n"; fi
           done
           q='query($o:String!,$n:String!,$b:String!){repository(owner:$o,name:$n){pullRequests(states:OPEN,baseRefName:$b,first:50,orderBy:{field:CREATED_AT,direction:ASC}){nodes{
                id number isDraft reviewDecision mergeStateStatus headRefOid autoMergeRequest{mergeMethod}
