@@ -43,7 +43,7 @@ The numbers of the last green run on the default branch are the reference (artif
 One total hides what each visitor downloads. With `bundle-parts: web-bundle-parts.json` the total is still measured and shown but stops blocking, and each part has its own limit and its own growth check:
 
 ```json
-{ "initial": { "max_kb": 120 }, "chunks": { "cortes*": 40, "telasPainel*": 60 } }
+{ "initial": { "max_kb": 120 }, "chunks": { "charts*": 40, "admin*": 60 } }
 ```
 
 - `initial`: what everyone downloads on opening the site (entry + static imports, read from the Vite `manifest.json`, an esbuild `metafile.json`, or else the tags of `index.html`). The run stops if none of these is found.
