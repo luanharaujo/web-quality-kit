@@ -281,6 +281,8 @@ def bundle_parts(directory, config_path):
                       "max_kb": limit(cfg["initial"]), "files": len(names)})
     for pattern, v in (cfg.get("chunks") or {}).items():
         hit = [f for f in files if fnmatch.fnmatch(os.path.basename(f), pattern)]
+        if not hit:  # a typo or a renamed chunk would leave the part unprotected
+            raise SystemExit("bundle parts: the chunk pattern %r matches no .js/.css file in %s" % (pattern, directory))
         parts.append({"name": pattern, "gzip_kb": round(sum(files[f] for f in hit), 1),
                       "max_kb": limit(v), "files": len(hit)})
     return parts
@@ -867,8 +869,8 @@ def compare(a):
         parts = b.get("parts")
         # With budgets per part the total is measured and shown but does not block.
         ok = first or bool(parts) or growth <= a.bundle_growth_pct
-        over = bool(b.get("max_kb")) and b["gzip_kb"] > b["max_kb"]
-        frac = b["gzip_kb"] / b["max_kb"] if b.get("max_kb") else 0
+        over = bool(b.get("max_kb")) and not parts and b["gzip_kb"] > b["max_kb"]
+        frac = b["gzip_kb"] / b["max_kb"] if b.get("max_kb") and not parts else 0
         grow = T("grow up to {g}%").format(g=num(a.bundle_growth_pct))
         lim = T("max {m} kB").format(m=num(b["max_kb"])) + "; " + grow if b.get("max_kb") else grow
         if parts:
