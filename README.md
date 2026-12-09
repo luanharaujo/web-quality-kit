@@ -16,7 +16,7 @@ Shared quality checks for web projects (static sites, React/Vite apps, Cloudflar
 | Accessibility (axe) | the axe-core rules inside Lighthouse's accessibility audit | `lighthouse-paths` |
 | Performance budget (phone, slow network) | `scripts/budget.py` on the Lighthouse reports: lab LCP, CLS, TBT (stands in for INP), page weight and JS weight per page; limits in `web-budget.json` | `budget-mode`, `budget-file` |
 | Site rules: cache, fonts, images | `scripts/site_rules.py` on the built site (no browser): Cloudflare `_headers` (hashed files `max-age=31536000, immutable`, HTML short, `s-maxage` included); fonts self-hosted, WOFF2, Latin subset (read from the font's cmap), at most 2 weights per family, no font CDN; every `<img>` with `alt` and `width`/`height` (or an inline `aspect-ratio`), WebP/AVIF (SVG fine), `loading="lazy"` after the first 2, files up to 1600 px and 300 KB | `site-rules`, `headers-file` |
-| Bundle size | sum of `.js` and `.css`, gzip, with a limit | `bundle-dir`, `bundle-max-kb` |
+| Bundle size | sum of `.js` and `.css`, gzip, with a limit | `bundle-dir`, `bundle-max-kb`, `bundle-parts` |
 | Vulnerable dependencies | `npm audit` on each lockfile | `audit-dirs` |
 | Tests | the repository's own command; lines starting with `ok` / `✓` / `PASS` count as passed and `FALHOU` / `not ok` / `✗` / `FAIL` as failed | `test-command` |
 | Personal data and secrets | `scripts/data_guard.py`: CPF/CNPJ with valid check digits, mobile numbers, e-mails, data files, tokens. Values are never printed, only masked and hashed | `data-guard: "true"` (public repositories) |
@@ -35,8 +35,20 @@ The numbers of the last green run on the default branch are the reference (artif
 
 - a lint, type, HTML or axe case is **new** (a case is file + rule + the text of its line, so cases that already existed only warn, even when their line number moves);
 - a broken link, a personal-data finding or a high/critical vulnerability is new;
-- the bundle grew more than `bundle-growth-pct` (default 10%);
+- the bundle grew more than `bundle-growth-pct` (default 10%), or, with `bundle-parts`, a part is over its limit or grew more than that (see below);
 - a test failed, or fewer tests pass.
+
+### Budgets per part (`bundle-parts`)
+
+One total hides what each visitor downloads. With `bundle-parts: web-bundle-parts.json` the total is still measured and shown but stops blocking, and each part has its own limit and its own growth check:
+
+```json
+{ "initial": { "max_kb": 120 }, "chunks": { "cortes*": 40, "telasPainel*": 60 } }
+```
+
+- `initial`: what everyone downloads on opening the site (entry + static imports, read from the Vite `manifest.json`, an esbuild `metafile.json`, or else the tags of `index.html`). The run stops if none of these is found.
+- `chunks`: file-name patterns (gzip, summed per pattern), each with its own limit.
+- Limits are in gzip kB. No `bundle-parts`: one total, as before.
 
 Lighthouse scores move a few points between runs of the same code, so they only warn (🟡 below 90 or more than 5 points below main). The modern-web check only warns. The first run, and any check main did not have yet, is a baseline: it shows what is bad and never fails. `fail-on-worse: "false"` turns the whole step into a report.
 

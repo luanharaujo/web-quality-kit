@@ -96,6 +96,30 @@ def main():
     base = worse(lambda m: m.pop("html"))
     rc, out = compare(base, worse(bad["new HTML error"]))
     assert rc == 0, out
+
+    # Budgets per part: the total may be high; only a part over its limit, or a
+    # part that grew more than 10%, fails.
+    def parts(initial=100.0, duo=20.0):
+        return lambda m: m["bundle"].update(gzip_kb=initial + duo + 60, max_kb=0, parts=[
+            {"name": "initial", "gzip_kb": initial, "max_kb": 120.0, "files": 3},
+            {"name": "cortes*", "gzip_kb": duo, "max_kb": 40.0, "files": 1}])
+    pbase = worse(parts())
+    rc, out = compare(pbase, worse(parts()))
+    assert rc == 0 and "🔴" not in out and "initial load" in out and "`cortes*`" in out, out
+    rc, out = compare(pbase, worse(parts(initial=125.0)))
+    assert rc == 1 and "🔴 | Bundle part initial load" in out, f"only the initial load over its limit must fail\n{out}"
+    rc, out = compare(pbase, worse(parts(duo=45.0)))
+    assert rc == 1 and "🔴 | Bundle part `cortes*`" in out, f"only the duo chunk over its limit must fail\n{out}"
+    rc, out = compare(pbase, worse(parts(duo=23.0)))
+    assert rc == 1, f"a part growing 15% must fail\n{out}"
+    # Total way up (other chunks grew) with every part inside its budget: green.
+    big = worse(parts())
+    big["metrics"]["bundle"]["gzip_kb"] = 400.0
+    rc, out = compare(pbase, big)
+    assert rc == 0 and "🔴" not in out, f"high total with parts inside must pass\n{out}"
+    # No parts configured: behaves as before (total growth gates).
+    rc, _ = compare(BASE, worse(bad["bundle +20%"]))
+    assert rc == 1
     print("web_health: ok")
 
 
