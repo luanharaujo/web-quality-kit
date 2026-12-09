@@ -54,6 +54,27 @@ def main():
     got = collect(d, {"initial": 5})
     assert got["initial"]["files"] == 2 and 2.9 < got["initial"]["gzip_kb"] < 3.3, got
 
+    # esbuild metafile: entry + static import; the dynamic import is not initial.
+    d = os.path.join(root, "esb")
+    blob(d + "/out/main.js", 3000)
+    blob(d + "/out/shared.js", 2000)
+    blob(d + "/out/lazy.js", 4000)
+    json.dump({"outputs": {
+        "out/main.js": {"entryPoint": "src/main.js", "imports": [
+            {"path": "out/shared.js", "kind": "import-statement"},
+            {"path": "out/lazy.js", "kind": "dynamic-import"}]},
+        "out/shared.js": {"imports": []}, "out/lazy.js": {"imports": []}},
+        }, open(os.path.join(d, "metafile.json"), "w"))
+    got = collect(d, {"initial": 9})
+    assert got["initial"]["files"] == 2 and 4.5 < got["initial"]["gzip_kb"] < 5.2, got
+
+    # A chunk pattern that matches nothing stops the run.
+    cp = os.path.join(root, "c0.json")
+    json.dump({"chunks": {"nope*": 5}}, open(cp, "w"))
+    r = subprocess.run([sys.executable, HEALTH, "collect", "--bundle", d, "--bundle-parts", cp],
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "nope*" in r.stderr, r
+
     # Nothing to find the initial load from: the run stops, it does not pass quietly.
     d = os.path.join(root, "none")
     blob(d + "/a.js", 100)
