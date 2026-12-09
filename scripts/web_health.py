@@ -191,6 +191,101 @@ def bundle_size(directory):
             "largest": [{"file": f, "gzip_kb": round(g / 1024, 1)} for g, f in files[:5]]}
 
 
+def _gz_kb(path):
+    return len(gzip.compress(open(path, "rb").read(), 9)) / 1024
+
+
+def initial_files(directory):
+    """Files every visitor downloads on opening the site: the entry plus its static
+    imports (Vite manifest or esbuild metafile), else the tags of index.html.
+    Returns (set of paths relative to directory, source) or (None, "")."""
+    for rel in (".vite/manifest.json", "manifest.json"):
+        mp = os.path.join(directory, rel)
+        if os.path.isfile(mp):
+            man = json.load(open(mp))
+            if not isinstance(man, dict) or not any(isinstance(v, dict) and "file" in v for v in man.values()):
+                continue
+            seen, out = set(), set()
+
+            def walk(key):
+                if key in seen or key not in man:
+                    return
+                seen.add(key)
+                ent = man[key]
+                out.add(ent["file"])
+                out.update(ent.get("css", []))
+                for imp in ent.get("imports", []):  # static only; dynamicImports are lazy
+                    walk(imp)
+            for key, ent in man.items():
+                if ent.get("isEntry"):
+                    walk(key)
+            return out, "manifest"
+    for rel in ("metafile.json", "meta.json"):
+        mp = os.path.join(directory, rel)
+        if os.path.isfile(mp):
+            outputs = json.load(open(mp)).get("outputs")
+            if not isinstance(outputs, dict):
+                continue
+            seen, out = set(), set()
+
+            def walk(key):
+                if key in seen or key not in outputs:
+                    return
+                seen.add(key)
+                out.add(key)
+                for imp in outputs[key].get("imports", []):
+                    if imp.get("kind") == "import-statement":
+                        walk(imp["path"])
+            for key, ent in outputs.items():
+                if ent.get("entryPoint"):
+                    walk(key)
+                    if ent.get("cssBundle"):
+                        out.add(ent["cssBundle"])
+            # metafile paths are relative to where esbuild ran: match by suffix later
+            return out, "metafile"
+    ip = os.path.join(directory, "index.html")
+    if os.path.isfile(ip):
+        html = open(ip, errors="replace").read()
+        out = set()
+        for tag in re.findall(r"<(?:script|link)\b[^>]*>", html, re.I):
+            m = re.search(r"(?:src|href)=[\"']([^\"'#?]+)", tag)
+            if not m or m.group(1).startswith(("http:", "https:", "//", "data:")):
+                continue
+            if "<script" in tag.lower() or re.search(r"rel=[\"'](?:stylesheet|modulepreload)", tag, re.I):
+                out.add(os.path.normpath(m.group(1).lstrip("/")))
+        return out, "html"
+    return None, ""
+
+
+def bundle_parts(directory, config_path):
+    """Budgets per part: the initial load and named chunks, each gzip with its own
+    limit. config: {"initial": {"max_kb": N}, "chunks": {"name*": N | {"max_kb": N}}}."""
+    import fnmatch
+    cfg = json.load(open(config_path))
+    files = {}
+    for path in glob.glob(os.path.join(directory, "**", "*"), recursive=True):
+        if os.path.isfile(path) and path.endswith((".js", ".mjs", ".css")):
+            files[os.path.relpath(path, directory)] = _gz_kb(path)
+    parts = []
+
+    def limit(v):
+        return float(v.get("max_kb", 0)) if isinstance(v, dict) else float(v or 0)
+    if "initial" in cfg:
+        init, source = initial_files(directory)
+        if init is None:
+            raise SystemExit("bundle parts: cannot find the initial load (no Vite manifest, esbuild metafile or index.html in %s)" % directory)
+        names = {f for f in files if f in init or any(i.endswith("/" + f) or i == f for i in init)}
+        if not names:
+            raise SystemExit("bundle parts: the initial load (%s) matches no .js/.css file in %s" % (source, directory))
+        parts.append({"name": "initial", "gzip_kb": round(sum(files[f] for f in names), 1),
+                      "max_kb": limit(cfg["initial"]), "files": len(names)})
+    for pattern, v in (cfg.get("chunks") or {}).items():
+        hit = [f for f in files if fnmatch.fnmatch(os.path.basename(f), pattern)]
+        parts.append({"name": pattern, "gzip_kb": round(sum(files[f] for f in hit), 1),
+                      "max_kb": limit(v), "files": len(hit)})
+    return parts
+
+
 def lighthouse(directory, wanted):
     """Median score per category over the runs, per URL, and axe results
     (Lighthouse's accessibility audits are axe-core rules)."""
@@ -272,6 +367,8 @@ def collect(a):
     if a.bundle:
         m["bundle"] = bundle_size(a.bundle)
         m["bundle"]["max_kb"] = a.bundle_max_kb
+        if a.bundle_parts:
+            m["bundle"]["parts"] = bundle_parts(a.bundle, a.bundle_parts)
     if a.lhci and glob.glob(os.path.join(a.lhci, "lhr-*.json")):
         m["lighthouse"], m["axe"] = lighthouse(a.lhci, a.lh_categories.split())
     if a.audit:
@@ -767,16 +864,34 @@ def compare(a):
     if "bundle" in head:
         b, bb = head["bundle"], base.get("bundle")
         growth = (b["gzip_kb"] - bb["gzip_kb"]) / bb["gzip_kb"] * 100 if bb and bb["gzip_kb"] else 0
-        ok = first or growth <= a.bundle_growth_pct
+        parts = b.get("parts")
+        # With budgets per part the total is measured and shown but does not block.
+        ok = first or bool(parts) or growth <= a.bundle_growth_pct
         over = bool(b.get("max_kb")) and b["gzip_kb"] > b["max_kb"]
         frac = b["gzip_kb"] / b["max_kb"] if b.get("max_kb") else 0
         grow = T("grow up to {g}%").format(g=num(a.bundle_growth_pct))
         lim = T("max {m} kB").format(m=num(b["max_kb"])) + "; " + grow if b.get("max_kb") else grow
+        if parts:
+            lim = T("informational (budgets per part)")
         vs = "—" if not bb else arrow(b["gzip_kb"] - bb["gzip_kb"], 1, higher_is_better=False)
         row(ok, over, T("Bundle size (JS+CSS, gzip)"),
             f"{bar(frac) + ' ' if frac else ''}{num(b['gzip_kb'], 1)} kB", lim, vs)
         if not ok:
             failed.append("bundle size")
+        old_parts = {x["name"]: x for x in (bb or {}).get("parts", [])}
+        for part in parts or []:
+            prev = old_parts.get(part["name"])
+            pg = (part["gzip_kb"] - prev["gzip_kb"]) / prev["gzip_kb"] * 100 if prev and prev["gzip_kb"] else 0
+            p_over = bool(part["max_kb"]) and part["gzip_kb"] > part["max_kb"]
+            p_ok = first or (not p_over and pg <= a.bundle_growth_pct)
+            pfrac = part["gzip_kb"] / part["max_kb"] if part["max_kb"] else 0
+            plim = (T("max {m} kB").format(m=num(part["max_kb"])) + "; " if part["max_kb"] else "") + grow
+            pvs = "—" if not prev else arrow(part["gzip_kb"] - prev["gzip_kb"], 1, higher_is_better=False)
+            label = T("initial load") if part["name"] == "initial" else "`" + part["name"] + "`"
+            row(p_ok, False, T("Bundle part") + " " + label,
+                f"{bar(pfrac) + ' ' if pfrac else ''}{num(part['gzip_kb'], 1)} kB", plim, pvs)
+            if not p_ok:
+                failed.append("bundle part " + part["name"])
 
     if "lighthouse" in head:
         bl = base.get("lighthouse", {})
@@ -936,6 +1051,7 @@ def main():
     c.add_argument("--links")
     c.add_argument("--bundle")
     c.add_argument("--bundle-max-kb", type=float, default=0)
+    c.add_argument("--bundle-parts", help="JSON with budgets per part (initial load, named chunks)")
     c.add_argument("--lhci")
     c.add_argument("--lh-categories", default="performance accessibility best-practices seo")
     c.add_argument("--audit", action="append", help="npm audit --json; 'dir:file' labels packages")

@@ -25,6 +25,8 @@
 #   KNIP            "absolute" or "baseline" = unused files, exports and dependencies
 #                   (knip, pinned in the kit's tools). Empty = off
 #   BUNDLE_DIR      folder whose .js/.css are summed; BUNDLE_MAX_KB its limit (gzip)
+#   BUNDLE_PARTS    JSON with budgets per part (initial load, named chunks); when set, the
+#                   total is shown but does not block and growth is checked per part
 #   AUDIT_DIRS      folders with a package-lock.json for npm audit, space separated
 #   TEST_COMMAND    shell command that runs the tests (output parsed for ok/FALHOU)
 #   DATA_GUARD      "true" = look for personal data and secrets (public repositories)
@@ -176,6 +178,7 @@ fi
 
 if [[ -n "${BUNDLE_DIR:-}" ]]; then
   args+=(--bundle "$BUNDLE_DIR" --bundle-max-kb "${BUNDLE_MAX_KB:-0}")
+  [[ -n "${BUNDLE_PARTS:-}" ]] && args+=(--bundle-parts "$BUNDLE_PARTS")
 fi
 
 if [[ -n "${AUDIT_DIRS:-}" ]]; then

@@ -74,6 +74,9 @@ inputs:
   bundle-max-kb:
     description: Bundle limit in kB (gzip), warning only. 0 = no limit.
     default: "0"
+  bundle-parts:
+    description: JSON file with budgets per part ({"initial":{"max_kb":N},"chunks":{"name*":N}}; gzip). The total then stops blocking and growth is checked per part. Empty = one total, as before.
+    default: ""
   bundle-growth-pct:
     description: Largest bundle growth against main, in percent.
     default: "10"
@@ -166,6 +169,7 @@ runs:
         KNIP: ${{ inputs.knip }}
         BUNDLE_DIR: ${{ inputs.bundle-dir }}
         BUNDLE_MAX_KB: ${{ inputs.bundle-max-kb }}
+        BUNDLE_PARTS: ${{ inputs.bundle-parts }}
         AUDIT_DIRS: ${{ inputs.audit-dirs }}
         TEST_COMMAND: ${{ inputs.test-command }}
         DATA_GUARD: ${{ inputs.data-guard }}
