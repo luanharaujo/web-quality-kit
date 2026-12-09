@@ -33,16 +33,16 @@ def main():
     blob(d + "/assets/index-a1.js", 3000)
     blob(d + "/assets/vendor-b2.js", 2000)
     blob(d + "/assets/index-a1.css", 1000)
-    blob(d + "/assets/cortes-c3.js", 5000)
+    blob(d + "/assets/charts-c3.js", 5000)
     json.dump({"index.html": {"file": "assets/index-a1.js", "isEntry": True, "imports": ["_v"],
-                              "css": ["assets/index-a1.css"], "dynamicImports": ["src/cortes.js"]},
+                              "css": ["assets/index-a1.css"], "dynamicImports": ["src/charts.js"]},
                "_v": {"file": "assets/vendor-b2.js"},
-               "src/cortes.js": {"file": "assets/cortes-c3.js", "isDynamicEntry": True}},
+               "src/charts.js": {"file": "assets/charts-c3.js", "isDynamicEntry": True}},
               open(os.path.join(d, "manifest.json"), "w"))
-    got = collect(d, {"initial": {"max_kb": 10}, "chunks": {"cortes*": 4}})
+    got = collect(d, {"initial": {"max_kb": 10}, "chunks": {"charts*": 4}})
     assert got["initial"]["files"] == 3 and 5.5 < got["initial"]["gzip_kb"] < 6.5, got
-    assert got["cortes*"]["files"] == 1 and 4.5 < got["cortes*"]["gzip_kb"] < 5.2, got
-    assert got["cortes*"]["max_kb"] == 4.0, got
+    assert got["charts*"]["files"] == 1 and 4.5 < got["charts*"]["gzip_kb"] < 5.2, got
+    assert got["charts*"]["max_kb"] == 4.0, got
 
     # No manifest: index.html tags (script, stylesheet, modulepreload).
     d = os.path.join(root, "html")
