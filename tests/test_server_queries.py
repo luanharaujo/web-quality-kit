@@ -285,5 +285,25 @@ check("lint: for loop and per-row batch flagged", [c["line"] for c in lb] == [9,
 check("lint: good server has nothing", lint(os.path.join(CASES, "handlers_good.mjs")) == [])
 check("lint: Promise.all and regex exec are not queries", lint(os.path.join(CASES, "loop_false_positives.mjs")) == [])
 
+# --- lint: the app's copy of the counter passes the kit's ESLint config -----------
+def eslint_errors(text):
+    app = os.path.realpath(tempfile.mkdtemp())
+    with open(os.path.join(app, "d1_queries.ts"), "w", newline="") as f:
+        f.write(text)
+    p = subprocess.run([os.path.join(ROOT, "tools", "node_modules", ".bin", "eslint"), "--config",
+                        os.path.join(ROOT, "tools", "eslint.config.mjs"), "--format", "json", "d1_queries.ts"],
+                       cwd=app, env=dict(os.environ, KIT_LINT_ROOT=app), capture_output=True, text=True)
+    return [m["ruleId"] for r in json.loads(p.stdout) for m in r["messages"] if m["severity"] == 2]
+
+
+with open(sq.TEMPLATE) as f:
+    counter = f.read()
+copy = eslint_errors(counter)
+check("lint: an identical counter copy has no errors", copy == [], copy)
+crlf = eslint_errors(counter.replace("\n", "\r\n"))
+check("lint: a CRLF checkout of the copy has no errors", crlf == [], crlf)
+edited = eslint_errors(counter + "export const x: any = 1\n")
+check("lint: an edited copy is linted in full", "@typescript-eslint/no-explicit-any" in edited, edited)
+
 print("server_queries: " + ("ok" if not fails else f"{fails} failed"))
 sys.exit(1 if fails else 0)
