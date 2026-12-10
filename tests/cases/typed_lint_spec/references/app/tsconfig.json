@@ -1,0 +1,1 @@
+{"compilerOptions":{"strict":true,"target":"es2022","module":"esnext","moduleResolution":"bundler","composite":true},"include":["src"]}

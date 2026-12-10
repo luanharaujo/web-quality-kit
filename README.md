@@ -9,6 +9,7 @@ Shared quality checks for web projects (static sites, React/Vite apps, Cloudflar
 | Check | Tool | Input |
 |---|---|---|
 | Lint, size and complexity | ESLint (`tools/eslint.config.mjs`: recommended + typescript-eslint + React hooks; complexity 15, function 120 lines, depth 4, 5 params, file 800 lines) | `lint-paths` |
+| Promises (type-aware lint) | `no-floating-promises`, `no-misused-promises`, `await-thenable` from typescript-eslint, on `.ts`/`.tsx` files covered by the repository's root `tsconfig.json` (and the projects it references). No tsconfig, or a file outside it: those rules are skipped with a `::warning::`, never a failure. Same "never worse than main" rule as the rest of the lint: an old case only warns, a new one fails. Lint takes longer, growing with the size of the TypeScript program. See `docs/spec_typed_lint.md` | `lint-paths` |
 | Types | `tsc --noEmit` with the project's own tsconfig (strict) | `tsc-projects` |
 | Valid HTML | html-validate (`tools/htmlvalidate.json`) | `html-globs` |
 | Broken links | linkinator on the built site (only the site's own links) | `site-dir` (`links-skip-paths` for files that live outside it on the real site) |

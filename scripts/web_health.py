@@ -360,6 +360,12 @@ def collect(a):
     m = out["metrics"]
     if a.eslint:
         m["eslint"] = eslint_cases(a.eslint, root)
+        out["lint_scope"] = dict(LINT_SCOPE)
+        if a.typed_files:
+            raw = open(a.typed_files).read().strip()
+            out["lint_scope"]["typed_files"] = json.loads(raw) if raw else []
+            eraw = open(a.eslint).read().strip()
+            out["lint_scope"]["linted_files"] = sorted(rel(f["filePath"], root) for f in (json.loads(eraw) if eraw else []))
     if a.tsc:
         m["tsc"] = tsc_cases(a.tsc, root)
     if a.html:
@@ -416,6 +422,31 @@ def collect(a):
 
 
 # --- compare -----------------------------------------------------------------
+
+# What the kit's lint config covers in this version. Saved with the numbers, so
+# a later run can tell a case main could not have seen (its rule did not run
+# on main, or its file kind was not linted) from a case that is really new.
+LINT_SCOPE = {"rules": ["@typescript-eslint/no-floating-promises", "@typescript-eslint/no-misused-promises",
+                        "@typescript-eslint/await-thenable"],
+              "extensions": [".mts", ".cts"]}
+
+
+def unmeasured(case, base_scope):
+    """True when main's numbers were taken by a kit that did not run this case's rule
+    (or did not lint its kind of file): the case is baseline, not new."""
+    scope = base_scope or {}
+    if case["rule"] in LINT_SCOPE["rules"]:
+        if case["rule"] not in scope.get("rules", []):
+            return True
+        # Main's typed files are known: a case in a file main linted but did not
+        # type (the repository adopted or widened its tsconfig since) is baseline
+        # too. A file main did not have at all is new code: its cases count.
+        if ("typed_files" in scope and case["file"] not in scope["typed_files"]
+                and case["file"] in scope.get("linted_files", [])):
+            return True
+    ext = os.path.splitext(case["file"])[1]
+    return ext in LINT_SCOPE["extensions"] and ext not in scope.get("extensions", [])
+
 
 def key(c):
     return (c["file"], c["rule"], c["text"])
@@ -816,7 +847,9 @@ def compare(a):
     if LANG == "pt":
         PT = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "panel_pt.json")))
     head = json.load(open(a.head))["metrics"]
-    base = None if a.base == "-" else json.load(open(a.base))["metrics"]
+    base_doc = None if a.base == "-" else json.load(open(a.base))
+    base = None if base_doc is None else base_doc["metrics"]
+    base_scope = (base_doc or {}).get("lint_scope")
     first = base is None
     base = base or {}
     rows, details, failed, hard_failed = [], [], [], []
@@ -840,6 +873,9 @@ def compare(a):
         cases = head[name]
         known = name in base
         new = [] if first or not known else new_cases(base[name], cases)
+        if name == "eslint":
+            # Cases of a rule main did not run are baseline: they warn, never fail.
+            new = [c for c in new if not unmeasured(c, base_scope)]
         old = len(cases) - len(new)
         gate = name not in WARN_ONLY
         ok = not (new and gate)
@@ -1048,6 +1084,7 @@ def main():
     c = sub.add_parser("collect")
     c.add_argument("--root", default=".")
     c.add_argument("--eslint")
+    c.add_argument("--typed-files")  # JSON list written by the kit lint config
     c.add_argument("--tsc", action="append", help="tsc output; 'dir:file' prefixes paths with dir")
     c.add_argument("--html")
     c.add_argument("--links")
