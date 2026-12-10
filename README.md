@@ -1,6 +1,6 @@
 # web-quality-kit
 
-Shared quality checks for web projects (static sites, React/Vite apps, Cloudflare Workers), kept in one place so every repository gets the same tools, the same health panel and the same "do not get worse" rule.
+Shared quality checks for web projects (static sites, React/Vite apps, Cloudflare Workers), kept in one place so every repository gets the same tools, the same health panel and the same "never worse than main" rule.
 
 ## What runs
 
@@ -32,7 +32,7 @@ Shared quality checks for web projects (static sites, React/Vite apps, Cloudflar
 
 Tools are pinned in `tools/package-lock.json` and installed with `npm ci --ignore-scripts` (no install script of any dependency runs); a new tool version is a pull request here.
 
-## Health against main ("do not get worse")
+## Health against main ("never worse than main")
 
 The numbers of the last green run on the default branch are the reference (artifact `web-health`). A pull request fails when:
 
@@ -296,6 +296,57 @@ Pages are named as asked in `paths` (a redirect or a site in a subfolder of `bas
 
 Availability needs a prober that writes `ISO time,1|0` lines (`probes-file`); an outage itself is the prober's alarm, this job only answers "will we miss the goal this month?". Lab numbers are not real users' numbers: they are the same phone every week, which is what makes a trend.
 
+## Mutation testing of the changed rules (`actions/mutation`)
+
+Tests that pass say little if they would also pass with a bug in the code. [StrykerJS](https://stryker-mutator.io/) (pinned in `tools/package-lock.json`) changes the code in small ways (`>=` becomes `>`, an `if` is forced true) and runs the app's own tests for each change; a change no test notices is a **survivor**: a test that is missing or too weak. Typical use: the rule modules (money, schedule, permissions), where a fake clock or a stubbed dependency can make tests green for the wrong reason.
+
+On a pull request it mutates **only the files the PR changed that match `mutation-paths`**; on the default branch (`mode: full`) it mutates every matching file and saves the numbers (artifact `mutation`, 90 days), which the pull requests compare with, file by file.
+
+```yaml
+name: Mutation          # the name the pull requests look up for main's numbers (full-workflow)
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  mutation:
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}   # your choice, see "Cost"
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@<sha> # vX
+      - uses: actions/setup-node@<sha> # vX
+        with: { node-version-file: .nvmrc }
+      - run: npm ci
+        working-directory: api
+      - uses: luanharaujo/web-quality-kit/actions/mutation@<sha> # vX.Y.Z
+        with:
+          mode: ${{ github.event_name == 'pull_request' && 'changed' || 'full' }}
+          mutation-paths: "src/rules/*.ts,src/schedule.ts"
+          test-command: npm test
+          working-directory: api
+```
+
+| Input | Default | Meaning |
+|---|---|---|
+| `mode` | (required) | `changed` (pull request) or `full` (default branch, by hand) |
+| `mutation-paths` | (required) | globs relative to `working-directory`, comma or newline separated; `*` stays in a folder, `**` crosses folders. `*.test.*`, `*.spec.*`, `*.d.ts` and `node_modules` are never mutated |
+| `test-command` | (required) | runs the tests from `working-directory`; exit 0 = pass. It must pass on the unmutated code, and should be the fast unit tests of the rules |
+| `working-directory` | `.` | project folder |
+| `budget-minutes` | `10` | time budget of the run; when it runs out the run stops cleanly and the panel says so |
+| `max-survivors` | `20` | survivors listed in the panel |
+| `full-workflow` | `Mutation` | the workflow whose full run on the default branch holds main's numbers |
+| `lang` | `en` | `en` or `pt` |
+
+The panel (job summary) shows the score of the changed files and of each file, `↑ ↓ =` against main's score of the same file when main's numbers exist (otherwise `new` and just the number), and the survivors with file, line and mutator. It is report only: never red (🟢 from 80% and not worse than main, 🟡 otherwise), and nothing in it fails the job. No changed file matching = one line, no tool installed. Over the budget, or tests that already fail on the unmutated code = a yellow note, job still green.
+
+**Cost.** Every mutant runs the test command once (a file with 40 mutants and 5 s of tests = about 3 to 4 minutes). Put it in a job of its own, on the runner you choose (`CI_RUNNER` for a self-hosted one, or hosted), and not in the job that gates the merge. Tests with a long start (a built bundle, a database) multiply that: point `test-command` at the unit tests of the rules.
+
+Spec: `docs/spec_mutation.md`. Proof: `python3 tests/test_mutation.py` (a fixture project with a strong and a weak test: the weak one leaves survivors with line and mutator, the strong one kills them; scope, panel states, budget stop and a failing start).
+
 ## Node.js updates (`actions/node-update`)
 
 Copy `templates/node-update.yml`. Once a week it reads nodejs.org's own release list and, when the LTS line the repo pins has a newer patch or minor, opens a pull request that changes only that number in `.node-version`, `.nvmrc` and `package.json` `engines.node` (exact, `^` or `~`). No Renovate, no other service.
@@ -484,7 +535,7 @@ python3 ../web-quality-kit/scripts/web_health.py compare - /tmp/health/health.js
 
 ## Kit's own tests
 
-`tests/test_site_rules.py` (a good built site has no case; a bad one has each cache, font and image problem caught by its own rule; exceptions hide only their files; absolute fails on any case, baseline on new ones), `tests/test_budget.py` (stricter limits apply, a looser one without a registered exception and an expired exception are errors, a desktop or fast-network report is an error; absolute fails over the limit, baseline only when worse or new), `tests/test_web_health.py` (each gate fails when worse, old cases only warn, the baseline never fails), `tests/test_timeouts.py` (every short fixed limit caught, a bare repository in the tree runs nothing, the helpers keep 30 s in CI only, the panel only warns), `tests/test_data_guard.py` (bad case caught, good case passes, no value in the output) and `tests/test_server_queries.py` (an example server with an N+1 in a loop, a batch built per row, a list route without the test and a missing index is caught; the good one with JOIN/IN and an index passes; the query headers never leave localhost and carry no SQL in production logs; the baseline only shrinks; lists without pagination and fetch calls without a time limit are caught) and `tests/test_duplication.py` (a copied block and a helper in 3 files are found; tests, dependencies and build output are left out; gate fails on a new clone or on growth beyond the tolerance, an old or moved clone and warn mode never fail), `tests/test_smells.py` (each bad swallowed error and mixed clock is caught on its line, the good and marked cases are not, a new case fails in `gate` and an old one only warns), `tests/test_pr_description.py` (lint copy equals the central one, the comment shows each check's real result, every panel metric is explained, create/update/skip on a fake API) and `tests/test_collect.sh` (every tool finds the problem planted in `tests/cases/site`; a heavy page fails the budget with a real Lighthouse run and the light one passes). They run in `.github/workflows/check.yml`.
+`tests/test_site_rules.py` (a good built site has no case; a bad one has each cache, font and image problem caught by its own rule; exceptions hide only their files; absolute fails on any case, baseline on new ones), `tests/test_budget.py` (stricter limits apply, a looser one without a registered exception and an expired exception are errors, a desktop or fast-network report is an error; absolute fails over the limit, baseline only when worse or new), `tests/test_web_health.py` (each gate fails when worse, old cases only warn, the baseline never fails), `tests/test_timeouts.py` (every short fixed limit caught, a bare repository in the tree runs nothing, the helpers keep 30 s in CI only, the panel only warns), `tests/test_data_guard.py` (bad case caught, good case passes, no value in the output) and `tests/test_server_queries.py` (an example server with an N+1 in a loop, a batch built per row, a list route without the test and a missing index is caught; the good one with JOIN/IN and an index passes; the query headers never leave localhost and carry no SQL in production logs; the baseline only shrinks; lists without pagination and fetch calls without a time limit are caught) and `tests/test_duplication.py` (a copied block and a helper in 3 files are found; tests, dependencies and build output are left out; gate fails on a new clone or on growth beyond the tolerance, an old or moved clone and warn mode never fail), `tests/test_smells.py` (each bad swallowed error and mixed clock is caught on its line, the good and marked cases are not, a new case fails in `gate` and an old one only warns), `tests/test_mutation.py` (only changed files that match the globs are mutated; a weak test leaves survivors with line and mutator, a strong one kills them; the panel compares with main and is never red; the run stops cleanly over the budget), `tests/test_pr_description.py` (lint copy equals the central one, the comment shows each check's real result, every panel metric is explained, create/update/skip on a fake API) and `tests/test_collect.sh` (every tool finds the problem planted in `tests/cases/site`; a heavy page fails the budget with a real Lighthouse run and the light one passes). They run in `.github/workflows/check.yml`.
 
 Interaction: `tests/test_interaction.sh` runs a demo app (`tests/interaction/demo`) with one good page and one bad page per rule, in both passes, and checks that each bad page is caught by its own rule and the good pages pass; `tests/test_interaction_browser.sh` proves that `browser: system` on a self-hosted runner installs no browser and fails without an executable `CHROME_PATH`; `tests/test_interaction_gate.py` proves the route scan, the coverage and new vs baseline (job `interaction`).
 

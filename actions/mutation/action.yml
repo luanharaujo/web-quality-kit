@@ -1,0 +1,249 @@
+# Incremental mutation testing with StrykerJS: the tool changes the code in
+# small ways (a `>=` becomes `>`, an `if` is forced true) and runs the app's
+# own tests; a change no test notices is a "survivor" and shows a test that is
+# missing or too weak. The score is the share of changes the tests caught.
+#
+# Two modes, the usual pattern for mutation testing in CI:
+#   changed  pull requests: only the files the PR changed that match
+#            `mutation-paths`, with a time budget, compared file by file with
+#            main's last full run (when there is one).
+#   full     push to the default branch (and by hand): every file that matches
+#            `mutation-paths`; its numbers are saved (artifact "mutation") for
+#            the pull requests.
+#
+# Report only: this action never fails because of the score. It fails only
+# when the kit's tools cannot be installed. No changed file matching = one
+# line and done; over the time budget = the run stops cleanly with a note.
+#
+# Cost: every mutant runs the test command once, so it is the heaviest check
+# of the kit. Run it in a job of its own on the runner you choose (a hosted
+# runner, or the repository's CI_RUNNER); never inside the job that gates the
+# merge. The test command must be the fast one (unit tests of the rules), not
+# an end-to-end suite.
+#
+# The calling job needs Node (actions/setup-node), the repository checked out,
+# the app's dependencies installed, `permissions: contents: read, actions: read`
+# (main's numbers) and, in changed mode, `pull-requests: read`.
+#
+# Usage:
+#   - uses: luanharaujo/web-quality-kit/actions/mutation@<sha> # vX.Y.Z
+#     with:
+#       mode: ${{ github.event_name == 'pull_request' && 'changed' || 'full' }}
+#       mutation-paths: "api/src/rules/*.ts,api/src/schedule.ts"
+#       test-command: npm test
+#       working-directory: api
+name: Mutation testing
+description: Mutation score of the changed files that match a list of globs (StrykerJS), report only.
+
+inputs:
+  mode:
+    description: "changed (pull request: changed files only) or full (every matching file)."
+    required: true
+  mutation-paths:
+    description: >
+      Globs of the files to mutate, comma or newline separated, relative to
+      working-directory ("*" stays inside a folder, "**" crosses folders). Test
+      files (*.test.*, *.spec.*) and type declarations are never mutated.
+    required: true
+  test-command:
+    description: >
+      Shell command that runs the tests, from working-directory. It must exit
+      0 when they pass and non-zero when any fails (that is how a mutant is
+      caught), and it must pass on the unmutated code.
+    required: true
+  working-directory:
+    description: Folder of the project (where the tests run), relative to the repository root.
+    default: "."
+  budget-minutes:
+    description: >
+      Time budget of the run itself. When it runs out the run stops and the
+      panel says so; the job does not fail.
+    default: "10"
+  max-survivors:
+    description: How many survivors the panel lists (line and mutator); the rest are in the artifact.
+    default: "20"
+  full-workflow:
+    description: Name of the app's workflow that runs mode full on the default branch (where main's numbers come from).
+    default: Mutation
+  lang:
+    description: Panel language, "en" or "pt".
+    default: en
+
+runs:
+  using: composite
+  steps:
+    - name: Check the inputs
+      shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        PATHS: ${{ inputs.mutation-paths }}
+        BUDGET: ${{ inputs.budget-minutes }}
+      run: |
+        if [[ "$MODE" != "changed" && "$MODE" != "full" ]]; then
+          echo "::error::mode must be changed or full, got '$MODE'"; exit 1
+        fi
+        if [[ "$MODE" == "changed" && "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+          echo "::error::mode changed needs a pull_request event"; exit 1
+        fi
+        if [[ -z "${PATHS//[[:space:],]/}" ]]; then
+          echo "::error::mutation-paths is empty: say which files to mutate"; exit 1
+        fi
+        if ! [[ "$BUDGET" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+          echo "::error::budget-minutes must be a number, got '$BUDGET'"; exit 1
+        fi
+        mkdir -p "$RUNNER_TEMP/mutation"
+
+    # Main's numbers: the last green full run on the default branch that saved them.
+    - name: Main's mutation numbers
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        FULL_WORKFLOW: ${{ inputs.full-workflow }}
+        MAIN: ${{ github.event.repository.default_branch }}
+      run: |
+        export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+        out="$RUNNER_TEMP/mutation/base"
+        if ! ids=$(gh run list --workflow "$FULL_WORKFLOW" --branch "$MAIN" --status success --limit 10 \
+            --json databaseId -q '.[].databaseId'); then
+          echo "::warning::Could not list the runs of '$FULL_WORKFLOW' on $MAIN; no comparison this time"
+          exit 0
+        fi
+        for id in $ids; do
+          if gh run download "$id" --name mutation --dir "$out" >/dev/null 2>&1 && [[ -f "$out/mutation.json" ]]; then
+            echo "Main's numbers from run $id"
+            exit 0
+          fi
+          rm -rf "$out"
+        done
+        echo "No mutation numbers on $MAIN yet."
+
+    - name: Files to mutate
+      id: scope
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        KIT: ${{ github.action_path }}/../..
+        MODE: ${{ inputs.mode }}
+        PATHS: ${{ inputs.mutation-paths }}
+        WORKDIR: ${{ inputs.working-directory }}
+        PR: ${{ github.event.pull_request.number }}
+        REPO: ${{ github.repository }}
+      run: |
+        export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+        dir="$RUNNER_TEMP/mutation"
+        if [[ "$MODE" == "changed" ]]; then
+          gh api "repos/$REPO/pulls/$PR/files" --paginate --jq '.[] | select(.status != "removed") | .filename' \
+            > "$dir/pr_files.txt"
+          python3 "$KIT/scripts/mutation.py" scope --globs "$PATHS" --root "$WORKDIR" --prefix "$WORKDIR" \
+            --changed "$dir/pr_files.txt" > "$dir/files.txt"
+        else
+          python3 "$KIT/scripts/mutation.py" scope --globs "$PATHS" --root "$WORKDIR" > "$dir/files.txt"
+        fi
+        n=$(wc -l < "$dir/files.txt" | tr -d ' ')
+        echo "Files to mutate: $n"
+        cat "$dir/files.txt"
+        if [[ "$n" -eq 0 ]]; then
+          echo "run=none" >> "$GITHUB_OUTPUT"
+        elif [[ "$MODE" == "full" && -f "$dir/base/mutation.json" ]] \
+            && [[ "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("commit",""))' "$dir/base/mutation.json")" == "$GITHUB_SHA" ]]; then
+          echo "run=same" >> "$GITHUB_OUTPUT"   # main's last full run is this very commit
+        else
+          echo "run=yes" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Install the kit's tools
+      if: steps.scope.outputs.run == 'yes'
+      shell: bash
+      working-directory: ${{ github.action_path }}/../../tools
+      run: npm ci --ignore-scripts --no-fund --no-audit --loglevel=error
+
+    # Exit codes: 0 done, 124 time budget ran out, anything else = Stryker
+    # could not run (e.g. the unmutated tests already fail). None of them fails
+    # the job: the panel says what happened.
+    - name: Mutation testing
+      if: steps.scope.outputs.run == 'yes'
+      id: run
+      shell: bash
+      env:
+        KIT: ${{ github.action_path }}/../..
+        WORKDIR: ${{ inputs.working-directory }}
+        TEST_COMMAND: ${{ inputs.test-command }}
+        BUDGET: ${{ inputs.budget-minutes }}
+      run: |
+        dir="$RUNNER_TEMP/mutation"
+        rc=0
+        python3 "$KIT/scripts/mutation.py" run --files "$dir/files.txt" --test-command "$TEST_COMMAND" \
+          --out "$dir" --stryker "$KIT/tools/node_modules/.bin/stryker" \
+          --budget-minutes "$BUDGET" --cwd "$WORKDIR" || rc=$?
+        echo "rc=$rc" >> "$GITHUB_OUTPUT"
+        echo "Mutation run exit code: $rc"
+
+    - name: Mutation panel
+      if: always() && steps.scope.outputs.run != ''
+      id: panel
+      shell: bash
+      env:
+        KIT: ${{ github.action_path }}/../..
+        MODE: ${{ inputs.mode }}
+        RUN: ${{ steps.scope.outputs.run }}
+        RC: ${{ steps.run.outputs.rc }}
+        BUDGET: ${{ inputs.budget-minutes }}
+        MAX: ${{ inputs.max-survivors }}
+        LANG_PANEL: ${{ inputs.lang }}
+      run: |
+        dir="$RUNNER_TEMP/mutation"
+        flags=(--max-survivors "$MAX" --lang "$LANG_PANEL" --budget-minutes "$BUDGET")
+        [[ -f "$dir/base/mutation.json" ]] && flags+=(--base "$dir/base/mutation.json")
+        case "$RUN" in
+          none)
+            python3 "$KIT/scripts/mutation.py" panel --state none "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0 ;;
+          same)
+            cp "$dir/base/mutation.json" "$dir/mutation.json"
+            echo "saved=yes" >> "$GITHUB_OUTPUT"
+            python3 "$KIT/scripts/mutation.py" panel --state same "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0 ;;
+        esac
+        version=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
+          "$KIT/tools/node_modules/@stryker-mutator/core/package.json" 2>/dev/null || echo unknown)
+        tool="stryker $version"
+        state=failed
+        if [[ "$RC" == "0" ]]; then
+          if [[ -f "$dir/report.json" ]] && python3 "$KIT/scripts/mutation.py" summarize "$dir/report.json" \
+              --scope "$MODE" --commit "$GITHUB_SHA" --tool "$tool" > "$dir/mutation.json"; then
+            state=ok
+          else
+            rm -f "$dir/mutation.json"; state=empty
+            echo "::warning::mutation report missing or unreadable"
+          fi
+        elif [[ "$RC" == "124" ]]; then
+          state=budget
+        else
+          echo "::warning::mutation testing did not run (exit ${RC:-?})"
+        fi
+        head=()
+        [[ "$state" == "ok" ]] && head=("$dir/mutation.json") && echo "saved=yes" >> "$GITHUB_OUTPUT"
+        python3 "$KIT/scripts/mutation.py" panel "${head[@]}" --state "$state" --rc "${RC:-?}" "${flags[@]}" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
+
+    # Only a full run (default branch) saves numbers for the pull requests.
+    - name: Save mutation numbers
+      if: always() && inputs.mode == 'full' && steps.panel.outputs.saved == 'yes'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: mutation
+        path: |
+          ${{ runner.temp }}/mutation/mutation.json
+          ${{ runner.temp }}/mutation/report.json
+        if-no-files-found: ignore
+        retention-days: 90
+
+    - name: Save the full report of a pull request
+      if: always() && inputs.mode == 'changed' && steps.panel.outputs.saved == 'yes'
+      continue-on-error: true
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: mutation-pr
+        path: ${{ runner.temp }}/mutation/report.json
+        if-no-files-found: ignore
+        retention-days: 7
