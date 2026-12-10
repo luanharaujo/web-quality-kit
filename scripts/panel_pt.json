@@ -111,5 +111,13 @@
  "Service level objective (slo.json)": "Meta de serviço (slo.json)",
  "a valid target": "meta válida",
  "Unused code and dependencies (knip)": "Código e dependências sem uso (knip)",
- "Unused code: configuration": "Código sem uso: configuração"
+ "Unused code: configuration": "Código sem uso: configuração",
+ "Code duplication (jscpd)": "Código duplicado (jscpd)",
+ "Duplication: configuration": "Duplicação: configuração",
+ "{n} clones": "{n} clones",
+ "main + {t} points, no new clone": "main + {t} pontos, nenhum clone novo",
+ "{n} lines": "{n} linhas",
+ "The share of duplicated lines grew beyond the tolerance": "A parte de linhas duplicadas passou da tolerância",
+ "Helper names declared in 3+ files (warning only)": "Nomes de helper declarados em 3+ arquivos (só aviso)",
+ "No duplication numbers from main: this is the baseline.": "Sem números de duplicação da main: esta é a linha de base."
 }

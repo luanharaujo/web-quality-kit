@@ -68,6 +68,30 @@ inputs:
   headers-file:
     description: The _headers file the site publishes. Empty = site-dir/_headers.
     default: ""
+  duplication:
+    description: >
+      Duplicated code (jscpd, pinned by the kit) and helper names declared in 3 or
+      more files. "warn" = shown in the panel with the share of duplicated lines and
+      the clones, never failing (a new check starts as a warning, like modern);
+      "gate" = a pull request that raises the share beyond duplication-tolerance
+      points, or adds a clone, fails ("never worse than main"; the first run is the
+      baseline); "off" = no check. Helper names are always a warning.
+    default: warn
+  duplication-paths:
+    description: Folders to measure (space separated). Empty = lint-paths, else the whole repository.
+    default: ""
+  duplication-ignore:
+    description: Extra globs to leave out (space separated, e.g. "src/generated/**"). node_modules, build output and generated files are always left out; tests and fixtures too, unless duplication-tests is true.
+    default: ""
+  duplication-tests:
+    description: '"true" = measure tests and fixtures too.'
+    default: "false"
+  duplication-tolerance:
+    description: Percentage points the share of duplicated lines may grow against main in gate mode.
+    default: "0.5"
+  duplication-min-lines:
+    description: Smallest block, in lines, that counts as a clone.
+    default: "8"
   bundle-dir:
     description: Folder whose .js and .css are summed (gzip). Empty = off.
     default: ""
@@ -167,6 +191,12 @@ runs:
         SITE_RULES: ${{ inputs.site-rules }}
         HEADERS_FILE: ${{ inputs.headers-file }}
         KNIP: ${{ inputs.knip }}
+        DUPLICATION: ${{ inputs.duplication }}
+        DUPLICATION_PATHS: ${{ inputs.duplication-paths }}
+        DUPLICATION_IGNORE: ${{ inputs.duplication-ignore }}
+        DUPLICATION_TESTS: ${{ inputs.duplication-tests }}
+        DUPLICATION_TOLERANCE: ${{ inputs.duplication-tolerance }}
+        DUPLICATION_MIN_LINES: ${{ inputs.duplication-min-lines }}
         BUNDLE_DIR: ${{ inputs.bundle-dir }}
         BUNDLE_MAX_KB: ${{ inputs.bundle-max-kb }}
         BUNDLE_PARTS: ${{ inputs.bundle-parts }}

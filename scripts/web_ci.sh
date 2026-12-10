@@ -24,6 +24,16 @@
 #   HEADERS_FILE    the published _headers file, default SITE_DIR/_headers
 #   KNIP            "absolute" or "baseline" = unused files, exports and dependencies
 #                   (knip, pinned in the kit's tools). Empty = off
+#   DUPLICATION     "warn" (default) = share of duplicated lines and clones (jscpd, pinned in the
+#                   kit's tools) and helper names declared in 3+ files, shown in the panel,
+#                   never failing; "gate" = a PR that raises the share beyond DUPLICATION_TOLERANCE
+#                   points or adds a clone fails; "off" = no check
+#   DUPLICATION_PATHS      folders to measure, space separated (default: LINT_PATHS, else ".")
+#   DUPLICATION_IGNORE     extra globs to leave out, space separated (node_modules, build output,
+#                          tests and fixtures too unless DUPLICATION_TESTS is true)
+#   DUPLICATION_TESTS      "true" = measure tests and fixtures too
+#   DUPLICATION_TOLERANCE  percentage points the share may grow in gate mode (default 0.5)
+#   DUPLICATION_MIN_LINES  smallest clone, in lines (default 8)
 #   BUNDLE_DIR      folder whose .js/.css are summed; BUNDLE_MAX_KB its limit (gzip)
 #   BUNDLE_PARTS    JSON with budgets per part (initial load, named chunks); when set, the
 #                   total is shown but does not block and growth is checked per part
@@ -199,6 +209,27 @@ if [[ -n "${TEST_COMMAND:-}" ]]; then
   log "Tests"
   bash -c "$TEST_COMMAND" 2>&1 | tee "$OUT/tests.txt"
   args+=(--tests "$OUT/tests.txt" --tests-exit "${PIPESTATUS[0]}")
+  end
+fi
+
+dup_mode="${DUPLICATION:-warn}"
+if [[ "$dup_mode" != "off" ]]; then
+  [[ "$dup_mode" == "warn" || "$dup_mode" == "gate" ]] \
+    || { echo "::error::duplication must be off, warn or gate, not '$dup_mode'"; exit 1; }
+  log "Duplication (jscpd) and helper names"
+  dup_flags=(--root "$PWD" --mode "$dup_mode" --paths "${DUPLICATION_PATHS:-${LINT_PATHS:-.}}"
+             --ignore "${DUPLICATION_IGNORE:-}" --tolerance "${DUPLICATION_TOLERANCE:-0.5}"
+             --min-lines "${DUPLICATION_MIN_LINES:-8}" --jscpd "$BIN/jscpd")
+  [[ "${DUPLICATION_TESTS:-}" == "true" ]] && dup_flags+=(--tests)
+  # A run that could not measure still writes its JSON (with "errors"): the panel
+  # shows it, red in gate mode and yellow in warn mode.
+  python3 "$KIT/scripts/duplication.py" check "${dup_flags[@]}" > "$OUT/duplication.json" \
+    || echo "::warning::duplication check could not run (see the panel)"
+  if [[ -s "$OUT/duplication.json" ]]; then
+    args+=(--duplication "$OUT/duplication.json")
+  elif [[ "$dup_mode" == "gate" ]]; then
+    echo "::error::duplication.py wrote nothing"; exit 1
+  fi
   end
 fi
 
