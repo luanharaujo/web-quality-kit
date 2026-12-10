@@ -68,10 +68,11 @@ if [[ -n "${LINT_PATHS:-}" ]]; then
   cfg="$KIT/tools/eslint.config.mjs"
   [[ -n "${ESLINT_CONFIG:-}" ]] && cfg="$ESLINT_CONFIG"
   # shellcheck disable=SC2086
-  KIT_LINT_ROOT="$PWD" "$BIN/eslint" --config "$cfg" --no-warn-ignored --no-error-on-unmatched-pattern --format json $LINT_PATHS > "$OUT/eslint.json"
+  KIT_TYPED_FILES_OUT="$OUT/typed_files.json" KIT_LINT_ROOT="$PWD" "$BIN/eslint" --config "$cfg" --no-warn-ignored --no-error-on-unmatched-pattern --format json $LINT_PATHS > "$OUT/eslint.json"
   rc=$?
   if [[ $rc -gt 1 ]]; then echo "::error::ESLint did not run (exit $rc)"; exit 1; fi
   args+=(--eslint "$OUT/eslint.json")
+  [[ -s "$OUT/typed_files.json" ]] && args+=(--typed-files "$OUT/typed_files.json")
   end
 fi
 
