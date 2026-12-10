@@ -402,6 +402,8 @@ def collect(a):
             m["knip_meta"] = {"mode": a.knip_mode, "errors": []}
         except (ValueError, OSError) as e:
             m["knip_meta"] = {"mode": a.knip_mode, "errors": [f"knip report unreadable: {e}"]}
+    if a.duplication:
+        m["duplication"] = json.load(open(a.duplication))
     if a.site_rules:
         r = json.load(open(a.site_rules))
         m["site_rules"] = {"mode": r["mode"], "errors": r["errors"], "excepted": len(r.get("excepted", [])),
@@ -841,6 +843,103 @@ def obs_rows(o, bo, row, details):
     return hard
 
 
+DUP_LABEL = "Code duplication (jscpd)"
+DUP_HELPERS = "Helper names declared in 3+ files (warning only)"
+
+
+def new_clones(base, head):
+    """Clones of head that main did not have. A clone is old when main had the
+    same block (even moved or renamed) or a clone between the same two files;
+    each old clone is used once, so a second copy of a block is new."""
+    by_hash = Counter(c["hash"] for c in base)
+    by_pair = Counter((c["a"], c["b"]) for c in base)
+    old = [False] * len(head)
+    # First the clones main had by content, so that a new clone between the
+    # same two files cannot use up the credit of an old one.
+    for n, c in enumerate(head):
+        if by_hash[c["hash"]] > 0:
+            by_hash[c["hash"]] -= 1
+            pair = (c["a"], c["b"])
+            if by_pair[pair] > 0:
+                by_pair[pair] -= 1
+            old[n] = True
+    # Then, of what is left, those between a pair of files main had a clone for.
+    for n, c in enumerate(head):
+        pair = (c["a"], c["b"])
+        if not old[n] and by_pair[pair] > 0:
+            by_pair[pair] -= 1
+            old[n] = True
+    return [c for n, c in enumerate(head) if not old[n]]
+
+
+def dup_rows(d, bd, row, details):
+    """Panel rows of the duplication check. Returns (hard, soft): hard = the
+    check could not run in gate mode; soft = gate mode and the code got more
+    duplicated than main (--no-fail turns it off like the other comparisons).
+    Warn mode never fails."""
+    hard, soft = [], []
+    gate = d.get("mode") == "gate"
+    if d.get("errors"):
+        row(False if gate else True, True, T("Duplication: configuration"), str(len(d["errors"])), T("none"), "—")
+        details += [f"<details open><summary>{T('Duplication: configuration')}</summary>", ""]
+        details += [f"- {e}" for e in d["errors"]] + ["", "</details>", ""]
+        if gate:
+            hard.append("duplication configuration")
+        return hard, soft
+    pct = d["percentage"]
+    tol = d.get("tolerance", 0.5)
+    if bd is None:
+        details += [T("No duplication numbers from main: this is the baseline."), ""]
+    comparable = bd is not None and not bd.get("errors")
+    # A main whose list was cut short cannot tell old clones from new ones: only the share is judged then.
+    cut = comparable and bd.get("clones", 0) > len(bd.get("clone_list") or [])
+    new = new_clones(bd.get("clone_list") or [], d.get("clone_list") or []) if comparable and not cut else []
+    grew = comparable and pct > bd["percentage"] + tol
+    regressed = bool(new) or grew
+    ok = not (gate and regressed)
+    vs = "—" if not comparable else arrow(pct - bd["percentage"], 1, higher_is_better=False)
+    now = f"{bar(min(pct / 10, 1))} {num(pct, 1)}% · " + T("{n} clones").format(n=d["clones"])
+    if new:
+        now += " (" + T("{n} new").format(n=len(new)) + ")"
+    if gate:
+        limit = T("main + {t} points, no new clone").format(t=num(tol, 1))
+    else:
+        limit = T("warning only")
+    row(ok, bool(d["clones"]) or (regressed and not gate), T(DUP_LABEL), now, limit, vs)
+    if gate and regressed:
+        soft.append(DUP_LABEL)
+    show = new if new else d["clone_list"][:15]
+    if show:
+        mark = ("🔴" if gate else "🟡") if new else "🟡"
+        title = T(DUP_LABEL) + ": " + (T("new") if new else T("existing")) + f" ({len(show)})"
+        details += [f"<details{' open' if new and gate else ''}><summary>{title}</summary>", ""]
+        details += [f"- {mark} `{c['a']}:{c['a_line']}` = `{c['b']}:{c['b_line']}` ({T('{n} lines').format(n=c['lines'])})"
+                    for c in show]
+        details += ["", "</details>", ""]
+    if grew and not new:
+        details += [f"- {T('The share of duplicated lines grew beyond the tolerance')}: "
+                    f"{num(bd['percentage'], 1)}% → {num(pct, 1)}%", ""]
+
+    helpers = d.get("helpers") or []
+    old = {(h.get("lang"), h["name"]): set(h["files"]) for h in (bd or {}).get("helpers", [])} if comparable else None
+    flagged = []
+    for h in helpers:
+        added = sorted(set(h["files"]) - (old.get((h.get("lang"), h["name"]), set()) if old is not None else set()))
+        flagged.append((h, added if old is not None else []))
+    n_new = sum(1 for _, added in flagged if added)
+    hvs = "—" if not comparable else arrow(len(helpers) - len(bd.get("helpers") or []), higher_is_better=False)
+    row(True, bool(helpers), T(DUP_HELPERS),
+        str(len(helpers)) + (" (" + T("{n} new").format(n=n_new) + ")" if n_new else ""), T("warning only"), hvs)
+    if helpers:
+        details += [f"<details{' open' if n_new else ''}><summary>{T(DUP_HELPERS)} ({len(helpers)})</summary>", ""]
+        for h, added in sorted(flagged, key=lambda x: (not x[1], x[0]["name"]))[:40]:
+            files = ", ".join(f"`{x}`" + (" (" + T("new") + ")" if x in added else "") for x in h["files"][:8])
+            more = f" … {T('{n} more').format(n=len(h['files']) - 8)}" if len(h["files"]) > 8 else ""
+            details.append(f"- 🟡 `{h['name']}` ({len(h['files'])}): {files}{more}")
+        details += ["", "</details>", ""]
+    return hard, soft
+
+
 def compare(a):
     global LANG, PT
     LANG = a.lang
@@ -986,6 +1085,19 @@ def compare(a):
             rows[:] = [r.replace("| 🟡 |", "| 🔴 |", 1).replace(f"| {T('none new')} |", f"| {T('none')} |")
                        if f"| {T(label)} |" in r else r for r in rows]
 
+    dup_hard = []
+    if "duplication" in head:
+        hard, soft = dup_rows(head["duplication"], base.get("duplication"), row, details)
+        dup_hard = hard
+        failed += hard + soft
+        hard_failed += hard
+    elif (base.get("duplication") or {}).get("mode") == "gate":
+        # A gate main ran that this PR dropped (input removed) must not pass in silence.
+        row(False, False, T(DUP_LABEL), T("not measured in this PR"), T("main measured it"), "—")
+        failed.append(DUP_LABEL)
+        hard_failed.append(DUP_LABEL)
+        dup_hard = [DUP_LABEL]
+
     if "budget" in head:
         hard, soft = budget_rows(head["budget"], base.get("budget"), first, row, details)
         failed += hard + soft
@@ -1064,7 +1176,9 @@ def compare(a):
         site = {dict(CASE_METRICS)[k] for k in SITE_RULES} | {"site rules configuration"}
         unused = {dict(CASE_METRICS)["knip"], "knip configuration"}
         rules = set(db_hard) | set(rule_hard) | set(login_hard)
-        groups = [("Performance budget", [x for x in hard_failed if x not in site | unused | rules]),
+        dups = set(dup_hard)
+        groups = [("Performance budget", [x for x in hard_failed if x not in site | unused | rules | dups]),
+                  ("Duplication", [x for x in hard_failed if x in dups]),
                   ("Rule broken", [x for x in hard_failed if x in rules]),
                   ("Site rules", [x for x in hard_failed if x in site]),
                   ("Unused code", [x for x in hard_failed if x in unused])]
@@ -1106,6 +1220,7 @@ def main():
     c.add_argument("--timeouts", help="timeout_check.py output (cases)")
     c.add_argument("--knip", help="knip --reporter json output")
     c.add_argument("--knip-mode", choices=["absolute", "baseline"], default="baseline")
+    c.add_argument("--duplication", help="duplication.py check output")
     c.add_argument("--site-rules", help="site_rules.py check output")
     c.add_argument("--auth", help="auth_check.py check output")
     c.add_argument("--observability", help="server_observability.py check output")

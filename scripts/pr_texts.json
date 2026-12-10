@@ -307,6 +307,16 @@
     "name": "Unused code (knip)",
     "means": "Files nobody imports, exports nobody uses and dependencies nobody needs, found by knip. Each one is weight to download, review and keep safe.",
     "rigor": "blocks"
+   },
+   {
+    "match": [
+     "Code duplication (jscpd)",
+     "Duplication: configuration",
+     "Helper names declared in 3+ files (warning only)"
+    ],
+    "name": "Duplicated code (jscpd)",
+    "means": "How much of the code is copied: the share of duplicated lines and the clones, plus helper functions declared under the same name in 3 or more files. A copy has to be fixed in every place. It only warns, unless the repository turned the gate on.",
+    "rigor": "warns"
    }
   ],
   "glossary": [
@@ -728,6 +738,18 @@
     "name": "Código sem uso (knip)",
     "means": "Arquivos que ninguém importa, exports que ninguém usa e dependências que ninguém precisa, achados pelo knip. Cada um é peso para baixar, revisar e manter seguro.",
     "rigor": "blocks"
+   },
+   {
+    "match": [
+     "Código duplicado (jscpd)",
+     "Duplicação: configuração",
+     "Nomes de helper declarados em 3+ arquivos (só aviso)",
+     "Code duplication (jscpd)",
+     "Helper names declared in 3+ files (warning only)"
+    ],
+    "name": "Código duplicado (jscpd)",
+    "means": "Quanto do código é cópia: a parte de linhas duplicadas e os clones, mais funções auxiliares declaradas com o mesmo nome em 3 ou mais arquivos. Uma cópia precisa ser corrigida em todos os lugares. Só avisa, a menos que o repositório ligue o bloqueio.",
+    "rigor": "warns"
    }
   ],
   "glossary": [
