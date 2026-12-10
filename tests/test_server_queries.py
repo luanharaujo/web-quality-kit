@@ -286,12 +286,12 @@ check("lint: good server has nothing", lint(os.path.join(CASES, "handlers_good.m
 check("lint: Promise.all and regex exec are not queries", lint(os.path.join(CASES, "loop_false_positives.mjs")) == [])
 
 # --- lint: the app's copy of the counter passes the kit's ESLint config -----------
-def eslint_errors(text):
+def eslint_errors(text, name="d1_queries.ts"):
     app = os.path.realpath(tempfile.mkdtemp())
-    with open(os.path.join(app, "d1_queries.ts"), "w", newline="") as f:
+    with open(os.path.join(app, name), "w", newline="") as f:
         f.write(text)
     p = subprocess.run([os.path.join(ROOT, "tools", "node_modules", ".bin", "eslint"), "--config",
-                        os.path.join(ROOT, "tools", "eslint.config.mjs"), "--format", "json", "d1_queries.ts"],
+                        os.path.join(ROOT, "tools", "eslint.config.mjs"), "--format", "json", name],
                        cwd=app, env=dict(os.environ, KIT_LINT_ROOT=app), capture_output=True, text=True)
     return [m["ruleId"] for r in json.loads(p.stdout) for m in r["messages"] if m["severity"] == 2]
 
@@ -304,6 +304,9 @@ crlf = eslint_errors(counter.replace("\n", "\r\n"))
 check("lint: a CRLF checkout of the copy has no errors", crlf == [], crlf)
 edited = eslint_errors(counter + "export const x: any = 1\n")
 check("lint: an edited copy is linted in full", "@typescript-eslint/no-explicit-any" in edited, edited)
+with open(os.path.join(ROOT, "templates", "server", "observe.ts")) as f:
+    observe = eslint_errors(f.read(), "observe.ts")
+check("lint: an identical observe.ts copy has no errors", observe == [], observe)
 
 print("server_queries: " + ("ok" if not fails else f"{fails} failed"))
 sys.exit(1 if fails else 0)

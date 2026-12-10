@@ -63,13 +63,17 @@ function countTsOutside(root, covered) {
 // A real path is a pattern in `files`: [id].ts, (group), {a} must match themselves.
 const globEscape = (p) => p.replace(/[[\]{}*?()!\\]/g, "\\$&");
 
-// The app's copy of the kit's query counter, which server-queries requires to be
-// byte-identical (so the app cannot fix its lint). An edited copy is linted in full.
-const COUNTER = fs.readFileSync(new URL("../templates/server/d1_queries.ts", import.meta.url), "utf8");
-function isCounterCopy(file) {
-  if (path.basename(file) !== "d1_queries.ts") return false;
+// The app's copies of kit templates that a check requires to be byte-identical
+// (server-queries, server-observability), so the app cannot fix their lint.
+// An edited copy is linted in full.
+const normalized = (file) => fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n");
+const COPIES = new Map(["d1_queries.ts", "observe.ts"].map(
+  (name) => [name, normalized(new URL(`../templates/server/${name}`, import.meta.url))]));
+function isKitCopy(file) {
+  const template = COPIES.get(path.basename(file));
+  if (template === undefined) return false;
   try {
-    return fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n") === COUNTER.replaceAll("\r\n", "\n");
+    return normalized(file) === template;
   } catch {
     return false;
   }
@@ -126,7 +130,7 @@ export default tseslint.config(
       "max-lines": ["warn", { max: 800, skipBlankLines: true, skipComments: true }],
     },
   },
-  { basePath: ROOT, files: [isCounterCopy], rules: { "@typescript-eslint/no-explicit-any": "off" } },
+  { basePath: ROOT, files: [isKitCopy], rules: { "@typescript-eslint/no-explicit-any": "off" } },
   // Type-aware promise rules, only for files a tsconfig covers.
   ...(typed.files.length === 0 ? [] : [{
     basePath: ROOT,
