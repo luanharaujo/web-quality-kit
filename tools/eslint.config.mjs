@@ -63,6 +63,18 @@ function countTsOutside(root, covered) {
 // A real path is a pattern in `files`: [id].ts, (group), {a} must match themselves.
 const globEscape = (p) => p.replace(/[[\]{}*?()!\\]/g, "\\$&");
 
+// The app's copy of the kit's query counter, which server-queries requires to be
+// byte-identical (so the app cannot fix its lint). An edited copy is linted in full.
+const COUNTER = fs.readFileSync(new URL("../templates/server/d1_queries.ts", import.meta.url), "utf8");
+function isCounterCopy(file) {
+  if (path.basename(file) !== "d1_queries.ts") return false;
+  try {
+    return fs.readFileSync(file, "utf8").replaceAll("\r\n", "\n") === COUNTER.replaceAll("\r\n", "\n");
+  } catch {
+    return false;
+  }
+}
+
 const typed = findProjects(ROOT);
 if (typed.invalid.length > 0) {
   console.error(`::warning::Typed lint skipped: invalid tsconfig (${typed.invalid.map((f) => path.relative(ROOT, f)).join(", ")}); ` +
@@ -114,6 +126,7 @@ export default tseslint.config(
       "max-lines": ["warn", { max: 800, skipBlankLines: true, skipComments: true }],
     },
   },
+  { basePath: ROOT, files: [isCounterCopy], rules: { "@typescript-eslint/no-explicit-any": "off" } },
   // Type-aware promise rules, only for files a tsconfig covers.
   ...(typed.files.length === 0 ? [] : [{
     basePath: ROOT,
