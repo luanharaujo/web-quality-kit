@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.36.0
+
+- Index check (`server-queries`): a scan of a whole index in a query with `WHERE` is now a missing index. Before, any `SCAN ... USING INDEX` passed, although it reads every row.
+- The index check also reads every fixed SQL string in `source` (`tools/sql_literals.mjs`), not only the SQL of the tested routes.
+- `baseline.scans` entries need a deadline (`until`); past it the panel warns. New `exempt_queries` (with a reason) and the `scans` subcommand, which prints baseline entries.
+- **Upgrading needs a change in `server-queries.json`:** see the README.
+
 ## 1.32.0
 
 - Type-aware lint for promises: `@typescript-eslint/no-floating-promises`, `no-misused-promises` and `await-thenable` on `.ts`/`.tsx` files covered by the repository's root `tsconfig.json`. No tsconfig or a file outside it: the rules are skipped with a warning, never a failure. A case new compared with main fails, an old one only warns (the existing comparison). The first run after upgrading compares with numbers taken without these rules: their cases (and those of `.mts`/`.cts` files) only warn. Paths with `[ ] { } * ? ( ) !` are matched literally. The same holds for old files that become typed when a repository adds or widens its tsconfig.

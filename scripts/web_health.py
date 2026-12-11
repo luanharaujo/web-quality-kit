@@ -664,6 +664,9 @@ def server_rows(s, bs, row, details):
         # item, so swapping one item for another, or a second identical one,
         # counts too, not only the size.
         compare = bool(bs) and measured_on_main(name)
+        # Main ran an older index rule, which found less: first measure again.
+        if name == "baseline_scans" and bs.get("scan_rules", 1) < s.get("scan_rules", 1):
+            compare = False
         before = Counter(ident(i) for i in bs.get(name, []))
         if name == "baseline_unpaged":
             # A route main already had in its baseline without the 3-vs-30 test
@@ -680,20 +683,28 @@ def server_rows(s, bs, row, details):
         now = str(len(items))
         if base_items:
             now += " (" + T("{n} in the baseline").format(n=len(base_items)) + ")"
+        late = sum(1 for i in base_items if i.get("overdue"))
+        if late:
+            now += "; " + T("{n} overdue").format(n=late)
+            print(f"::warning::{label}: {late} baseline entries past their deadline", file=sys.stderr)
         row(ok, bool(base_items), T(label), now, T("none; baseline never grows"), vs)
         if not ok:
             hard.append(label)
         if items or base_items:
             details.extend([f"<details{' open' if items else ''}><summary>{T(label)}</summary>", ""])
             details.extend(f"- 🔴 {fmt(i)}" for i in items)
-            details.extend(f"- 🟡 {fmt(i)} ({T('baseline')})" for i in base_items[:40])
+            # Overdue first, so the cut at 40 never hides one.
+            shown = sorted(base_items, key=lambda i: not i.get("overdue"))[:40]
+            details.extend(f"- 🟡 {fmt(i)} ({T('baseline')})" for i in shown)
             details.extend(["", "</details>", ""])
 
     tolerated("baseline_routes", SERVER_LABELS["uncovered"], s["uncovered"], s["baseline_routes"],
               lambda r: f"`{r['route']}`" + (f" {r['where']}" if r.get("where") else ""))
     if s.get("indexes"):
         tolerated("baseline_scans", SERVER_LABELS["scans"], s["scans"], s["baseline_scans"],
-                  lambda x: f"`{x['table']}`: {x['plan']} · `{x['sql'][:120]}`")
+                  lambda x: f"`{x['table']}`: {x['plan']} · `{x['sql'][:120]}`"
+                  + (f" {x['where']}" if x.get("where") else "")
+                  + (" · " + T("overdue since {date}").format(date=x["until"]) if x.get("overdue") else ""))
     if "unpaged" in s and s["routes"]:
         tolerated("baseline_unpaged", SERVER_LABELS["unpaged"], s["unpaged"], s["baseline_unpaged"],
                   lambda r: f"`{r['route']}`: {r.get('problem', '')}")

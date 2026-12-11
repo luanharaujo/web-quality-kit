@@ -26,6 +26,7 @@
   },
   "migrations": "api/migrations",
   "exempt_tables": {},
+  "exempt_queries": [],
   "baseline": {
     "routes": [],
     "scans": [],
