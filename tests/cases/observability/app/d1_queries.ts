@@ -19,6 +19,10 @@
 //   the request (base64 of a JSON list), for the kit's index check (EXPLAIN
 //   QUERY PLAN). Any other host never gets them, even with the variable set
 //   by mistake.
+// - Test suite: with DB_SQL_LOG = "1" (passed by the test runner, never in
+//   wrangler.toml) and a request to localhost, each distinct SQL is printed
+//   once as "d1-sql <base64>". The kit's db-indexes action reads those lines
+//   from the server logs and checks the indexes of everything the tests ran.
 // - opts.onQueries receives every query (SQL text and time) for checks that
 //   need them, such as an index checker (EXPLAIN QUERY PLAN) in tests.
 //
@@ -40,6 +44,8 @@ export interface QueryCountOptions {
 
 export const QUERY_HEADER = 'x-db-queries'
 export const SQL_HEADER = 'x-db-sql'
+export const SQL_LOG_PREFIX = 'd1-sql '
+const logged = new Set<string>()
 const LOCAL_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '::1'])
 // Symbols the statement proxy answers, so batch() can unwrap it.
 const RAW = Symbol('db-queries.raw')
@@ -125,6 +131,24 @@ export function headerAllowed(req: Request, env: Record<string, unknown>): boole
   return LOCAL_HOSTS.has(new URL(req.url).hostname)
 }
 
+export function sqlLogAllowed(req: Request, env: Record<string, unknown>): boolean {
+  if (env.DB_SQL_LOG !== '1') return false
+  return LOCAL_HOSTS.has(new URL(req.url).hostname)
+}
+
+// Printed as each query is recorded, so one run after the response
+// (ctx.waitUntil) is seen too.
+function logEachSql(queries: QueryRecord[]) {
+  queries.push = (...added: QueryRecord[]) => {
+    for (const { sql } of added) {
+      if (logged.has(sql)) continue
+      logged.add(sql)
+      console.log(SQL_LOG_PREFIX + toBase64(sql))
+    }
+    return Array.prototype.push.apply(queries, added)
+  }
+}
+
 export async function withQueryCount<E extends Record<string, any>>(
   req: Request,
   env: E,
@@ -134,6 +158,7 @@ export async function withQueryCount<E extends Record<string, any>>(
   const binding = opts.binding || 'DB'
   if (!env || !env[binding]) return handler(env)
   const queries: QueryRecord[] = []
+  if (sqlLogAllowed(req, env)) logEachSql(queries)
   const counted = { ...env, [binding]: countQueries(env[binding], queries) } as E
   const t0 = Date.now()
   let res: Response
