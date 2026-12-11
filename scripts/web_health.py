@@ -63,6 +63,9 @@ import statistics
 import sys
 from collections import Counter
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from server_queries import sql_key  # noqa: E402
+
 SEVERITIES = ["critical", "high", "moderate", "low"]
 LH_CATEGORIES = [("performance", "Performance"), ("accessibility", "Accessibility"),
                  ("best-practices", "Best practices"), ("seo", "SEO")]
@@ -643,7 +646,11 @@ def server_rows(s, bs, row, details):
     def ident(item):
         if "file" in item:
             return (item["file"], item["text"])
-        return item.get("route") or (item.get("table"), item.get("sql"))
+        if "table" in item:
+            # Matched the way the check matches them, so a new inline value is
+            # not read as a baseline that grew.
+            return (item["table"], sql_key(item.get("sql", "")))
+        return item.get("route")
 
     def measured_on_main(name):
         # A check main never ran (no migrations or source then) has no numbers

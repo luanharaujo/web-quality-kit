@@ -396,6 +396,21 @@ check("tests' SQL: a case in the baseline passes", rc == 0 and "1 in the baselin
 write_log("b.log", "SELECT x FROM made_at_run_time WHERE y = ?")
 rc, out = run_indexes(listed)
 check("tests' SQL: a table the migrations do not have is listed, not failed", rc == 0 and "made_at_run_time" in out, out)
+empty = tempfile.mkdtemp(dir=os.path.join(ROOT, "tests", "cases"))
+try:
+    rc, out = run_indexes(cfg("good", migrations=os.path.relpath(empty, ROOT)))
+finally:
+    shutil.rmtree(empty)
+check("tests' SQL: a migrations folder with no tables fails instead of passing unread", rc == 1 and "only 0 of" in out, out)
+
+
+def valued(day):
+    return {"table": "orders", "sql": f"SELECT total FROM orders WHERE day > '{day}'", "plan": "SCAN orders"}
+
+
+main_run = dict(past, baseline_scans=[valued("2026-01-01")])
+check("baseline: another inline value than main is the same case, not growth",
+      panel(dict(past, baseline_scans=[valued("2026-02-02")]), main_run)[0] == 0)
 check("same case: inline values and the length of a parameter list do not matter",
       sq.sql_key("SELECT a FROM t WHERE k IN (?1, ?2, ?3) AND d > '2026-01-01' LIMIT 50")
       == sq.sql_key("SELECT a FROM t WHERE k IN (?) AND d > 'x' LIMIT 10"))
