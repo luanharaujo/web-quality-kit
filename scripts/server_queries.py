@@ -3,6 +3,8 @@
 uses the kit's query counter, templates/server/d1_queries.ts).
 
   server_queries.py check [--config server-queries.json] [--root .] > server_queries.json
+  server_queries.py scans [--config server-queries.json] [--root .] [--days 60]
+      the index cases of the fixed SQL, as baseline.scans entries (no server)
 
 1. N+1: every list route is called with 3 rows and with 30 rows in the
    database; the number of queries (header x-db-queries) must be the same.
@@ -12,11 +14,14 @@ uses the kit's query counter, templates/server/d1_queries.ts).
    the test is red. Mode "baseline" (old repository migrating): routes listed
    in baseline.routes are tolerated; any other is red, and the list may not
    grow against main (web_health.py compare).
-3. Indexes: the SQL of every tested request (header x-db-sql) goes through
-   EXPLAIN QUERY PLAN on an in-memory SQLite with the repository's
-   migrations. A full table scan where the query filters or joins, or an
-   automatic index, means a missing index = red, unless the table is in
-   exempt_tables (with a reason) or the query is in baseline.scans.
+3. Indexes: every SQL written as a fixed string in "source", plus the SQL of
+   every tested request (header x-db-sql), goes through EXPLAIN QUERY PLAN on
+   an in-memory SQLite with the repository's migrations. A full table scan
+   where the query filters or joins, a scan of a whole index where the query
+   filters, or an automatic index, means a missing index = red, unless the
+   table is in exempt_tables or the query in exempt_queries (each with a
+   reason), or in baseline.scans with a deadline ("until"); past it the panel
+   says overdue.
 4. Safety: the counter must be the kit's own copy, and DB_QUERY_HEADERS may
    never be set in a wrangler config (that would be production).
 
@@ -38,6 +43,7 @@ Config (server-queries.json, paths relative to the repository root):
                   interaction check's scanner (scripts/interaction_gate.py)
   migrations      folder of .sql migrations (index check; empty = off)
   exempt_tables   {"plans": "reason"} small-by-nature tables
+  exempt_queries  [{"sql": s, "reason": r}] a scan that is on purpose
   pagination      {"param": "limit", "size": 10, "max": 50, "next_fields": [...],
                   "items_field": "items", "exempt": {"GET /totals": "reason"},
                   "cache_buster": "_rows"} (cache_buster: extra query parameter
@@ -47,7 +53,7 @@ Config (server-queries.json, paths relative to the repository root):
                   else the only list in the response; exempt = tested lists that do
                   not page by nature, such as a grouped summary, each with a reason)
   fetch_timeout   {"max_ms": 10000, "internal_hosts": ["api.example.com"]}
-  baseline        {"routes": [...], "scans": [{"table": t, "sql": s}],
+  baseline        {"routes": [...], "scans": [{"table": t, "sql": s, "until": "YYYY-MM-DD"}],
                    "unpaged": ["GET /x"], "fetch": [{"file": f, "text": t}]}
 
 5. Pagination: each tested list route, with more rows than a page, called
@@ -63,6 +69,7 @@ import argparse
 import http.client
 import base64
 import collections
+import datetime
 import json
 import os
 import re
@@ -80,6 +87,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 KIT = os.path.dirname(HERE)
 TEMPLATE = os.path.join(KIT, "templates", "server", "d1_queries.ts")
 SIZES = (3, 30)
+# Raised when the index rule finds more than before, so the first run on the new
+# rule is a first measure and not a baseline that grew.
+SCAN_RULES = 2
 LEAK_VAR = "DB_QUERY_HEADERS"
 
 
@@ -294,8 +304,9 @@ def plan(db, sql):
 
 def missing_indexes(db, sql):
     """Tables read in full where an index would do: a bare SCAN when the query
-    filters (WHERE) or when it is not the first table read (a join), and any
-    automatic index SQLite builds on the fly."""
+    filters (WHERE) or when it is not the first table read (a join), a SCAN of
+    a whole index when the query filters (it reads every row all the same; a
+    SEARCH is what narrows), and any automatic index SQLite builds on the fly."""
     tables = {r[0].lower() for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     # The plan names a table by its alias when it has one (FROM orders o).
     alias = {t: t for t in tables}
@@ -315,13 +326,82 @@ def missing_indexes(db, sql):
         reads += 1
         if "AUTOMATIC" in rest:
             found.append((table, detail))
-        elif verb == "SCAN" and "USING" not in rest and (filters or reads > 1):
+        elif verb == "SCAN" and (filters or ("USING" not in rest and reads > 1)):
             found.append((table, detail))
     return found
 
 
 def norm_sql(sql):
     return re.sub(r"\s+", " ", sql).strip()
+
+
+def fixed_sql(cfg, root):
+    """SQL written as a fixed string in the source (tools/sql_literals.mjs)."""
+    src = [d for d in cfg.get("source", []) if os.path.exists(os.path.join(root, d))]
+    if not src:
+        return {"queries": [], "dynamic": 0}
+    out = subprocess.run(["node", os.path.join(KIT, "tools", "sql_literals.mjs"), root, *src],
+                         capture_output=True, text=True)
+    if out.returncode:
+        raise RuntimeError(f"sql_literals.mjs failed: {out.stderr.strip()[-300:]}")
+    return json.loads(out.stdout)
+
+
+def deadline(entry):
+    try:
+        return datetime.date.fromisoformat(str(entry.get("until", "")))
+    except ValueError:
+        return None
+
+
+def scan_cases(cfg, db, queries, today=None):
+    """(new, tolerated, not explained) for [(sql, where)]; one case per table
+    and query. A fixed string the schema cannot explain (a table made at run
+    time) is only counted; SQL that really ran (where = "") is an error."""
+    today = today or datetime.date.today()
+    small = {t.lower() for t in cfg.get("exempt_tables", {})}
+    on_purpose = {norm_sql(q.get("sql", "")) for q in cfg.get("exempt_queries", [])}
+    base = cfg.get("baseline", {}).get("scans", []) if cfg.get("mode") == "baseline" else []
+    known = {(s["table"].lower(), norm_sql(s["sql"])): deadline(s) for s in base}
+    new, old, unexplained, seen = [], [], [], set()
+    for q, where in queries:
+        text = norm_sql(q)
+        if text in on_purpose:
+            continue
+        try:
+            hits = missing_indexes(db, q)
+        except (sqlite3.Error, sqlite3.Warning) as e:
+            unexplained.append((text, where, str(e)))
+            continue
+        for table, detail in hits:
+            if table in small or (table, text) in seen:
+                continue
+            seen.add((table, text))
+            item = {"table": table, "sql": text, "plan": detail}
+            if where:
+                item["where"] = where
+            if (table, text) not in known:
+                new.append(item)
+                continue
+            until = known[(table, text)]
+            if until:
+                item["until"] = until.isoformat()
+                item["overdue"] = until < today
+            old.append(item)
+    return new, old, unexplained
+
+
+def config_errors(cfg):
+    err = []
+    for q in cfg.get("exempt_queries", []):
+        if not str(q.get("reason", "")).strip() or not str(q.get("sql", "")).strip():
+            err.append(f"exempt_queries: each entry needs sql and a reason: {norm_sql(str(q.get('sql', '')))[:80]}")
+    if cfg.get("mode") == "baseline":
+        late = [s for s in cfg.get("baseline", {}).get("scans", []) if not deadline(s)]
+        if late:
+            err.append(f'baseline.scans: {len(late)} entries without a deadline ("until": "YYYY-MM-DD"), '
+                       f"first: {norm_sql(str(late[0].get('sql', '')))[:80]}")
+    return err
 
 
 # --- check -------------------------------------------------------------------
@@ -351,7 +431,8 @@ def check(cfg, root):
            # Set only once each part has really run: a main whose server or
            # lint failed has no numbers for it, so the PR's run is a first measure.
            "measured": {"routes": True, "scans": False, "unpaged": False, "fetch": False},
-           "unpaged": [], "baseline_unpaged": [], "fetch": [], "baseline_fetch": []}
+           "unpaged": [], "baseline_unpaged": [], "fetch": [], "baseline_fetch": [],
+           "scan_rules": SCAN_RULES, "static": {"fixed": 0, "dynamic": 0, "unexplained": 0}}
     err = out["errors"]
     if out["mode"] not in ("absolute", "baseline"):
         err.append(f"mode must be absolute or baseline, not {out['mode']!r}")
@@ -360,6 +441,7 @@ def check(cfg, root):
                       **cfg.get("pagination", {}).get("exempt", {})}.items():
         if not str(why).strip():
             err.append(f"exemption without a reason: {name}")
+    err.extend(config_errors(cfg))
     counter = os.path.join(root, cfg.get("counter", ""))
     if not cfg.get("counter") or not os.path.isfile(counter):
         err.append("counter: the app's copy of templates/server/d1_queries.ts was not found")
@@ -406,7 +488,34 @@ def check(cfg, root):
     except (RuntimeError, ValueError) as e:
         err.append(str(e))
 
+    db, static = None, []
+    if cfg.get("migrations"):
+        try:
+            db = schema_db(root, cfg["migrations"])
+            literals = fixed_sql(cfg, root)
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as e:
+            err.append(f"migrations: {e}")
+            db = None
+        else:
+            static = [(q["sql"], f"{q['file']}:{q['line']}") for q in literals["queries"]]
+            out["static"].update(fixed=len(static), dynamic=literals["dynamic"])
+
+    def indexes(ran, complete=True):
+        if db is None:
+            return
+        # The fixed strings first, so a case keeps its file and line.
+        new, old, unexplained = scan_cases(cfg, db, static + [(q, "") for q in ran])
+        out["scans"], out["baseline_scans"] = new, old
+        for text, where, why in unexplained:
+            if where:
+                out["static"]["unexplained"] += 1
+            else:
+                err.append(f"EXPLAIN failed for {text[:120]}: {why}")
+        # With the server down the SQL it would have run is missing: not a measure.
+        out["measured"]["scans"] = complete and bool(static or ran)
+
     if not cfg.get("routes"):
+        indexes([])
         return out
     tmp = tempfile.mkdtemp(prefix="db-queries-")
     server = None
@@ -428,6 +537,7 @@ def check(cfg, root):
         out["measured"]["unpaged"] = True
     except (RuntimeError, KeyError, json.JSONDecodeError) as e:
         err.append(f"server: {e}")
+        indexes([], complete=False)
         return out
     finally:
         if server:
@@ -439,27 +549,17 @@ def check(cfg, root):
             out["routes"].append({"route": route_key(r["route"]), "small": c[SIZES[0]], "large": c[SIZES[1]],
                                   "ok": c[SIZES[0]] == c[SIZES[1]]})
 
-    if cfg.get("migrations"):
-        try:
-            db = schema_db(root, cfg["migrations"])
-        except (OSError, sqlite3.Error) as e:
-            err.append(f"migrations: {e}")
-            return out
-        small = {t.lower() for t in cfg.get("exempt_tables", {})}
-        known = {(s["table"].lower(), norm_sql(s["sql"])) for s in base.get("scans", [])} if out["mode"] == "baseline" else set()
-        for q in sql:
-            try:
-                hits = missing_indexes(db, q)
-            except sqlite3.Error as e:
-                err.append(f"EXPLAIN failed for {norm_sql(q)[:120]}: {e}")
-                continue
-            for table, detail in hits:
-                if table in small:
-                    continue
-                item = {"table": table, "sql": norm_sql(q), "plan": detail}
-                (out["baseline_scans"] if (table, norm_sql(q)) in known else out["scans"]).append(item)
-        out["measured"]["scans"] = True
+    indexes(sql)
     return out
+
+
+def baseline_entries(cfg, root, days):
+    """Index cases of the fixed SQL not yet exempt, as baseline.scans entries."""
+    db = schema_db(root, cfg["migrations"])
+    static = [(q["sql"], f"{q['file']}:{q['line']}") for q in fixed_sql(cfg, root)["queries"]]
+    new, _, _ = scan_cases(cfg, db, static)
+    until = (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
+    return [{"table": c["table"], "sql": c["sql"], "until": until} for c in new]
 
 
 def main():
@@ -468,6 +568,10 @@ def main():
     c = sub.add_parser("check")
     c.add_argument("--config", default="server-queries.json")
     c.add_argument("--root", default=".")
+    s = sub.add_parser("scans")
+    s.add_argument("--config", default="server-queries.json")
+    s.add_argument("--root", default=".")
+    s.add_argument("--days", type=int, default=60)
     a = p.parse_args()
     root = os.path.abspath(a.root)
     try:
@@ -476,6 +580,9 @@ def main():
     except (OSError, json.JSONDecodeError) as e:
         print(json.dumps({"mode": "absolute", "routes": [], "uncovered": [], "baseline_routes": [], "scans": [],
                           "baseline_scans": [], "indexes": False, "errors": [f"{a.config}: {e}"]}))
+        return 0
+    if a.cmd == "scans":
+        print(json.dumps(baseline_entries(cfg, root, a.days), ensure_ascii=False, indent=2))
         return 0
     print(json.dumps(check(cfg, root), ensure_ascii=False))
     return 0

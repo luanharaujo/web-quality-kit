@@ -70,7 +70,8 @@ check("bad: panel in Portuguese", PT["Database queries per list (3 vs 30 rows)"]
 
 # --- baseline mode: tolerated today, never grows -------------------------------
 base_cfg = cfg("bad", mode="baseline", baseline={"routes": ["GET /products"],
-               "scans": [{"table": "orders", "sql": "SELECT total FROM orders WHERE customer_id = ?"}]},
+               "scans": [{"table": "orders", "sql": "SELECT total FROM orders WHERE customer_id = ?",
+                          "until": "2999-01-01"}]},
                exempt={"GET /health": "no list"})
 old = sq.check(base_cfg, ROOT)
 check("baseline: listed route tolerated", old["uncovered"] == [] and len(old["baseline_routes"]) == 1, old)
@@ -273,6 +274,72 @@ node = subprocess.run(["node", os.path.join(CASES, "counter_check.mjs")], captur
 for line in node.stdout.splitlines():
     check("counter: " + line.split(" ", 1)[1], line.startswith("ok "), line)
 check("counter: node checks ran", node.returncode == 0 and node.stdout.count("ok ") >= 5, node.stdout + node.stderr)
+
+# --- indexes: a whole-index scan, all fixed SQL, deadlines (1.36.0) ---------------
+db = sqlite3.connect(":memory:")
+db.executescript("""
+CREATE TABLE products (id INTEGER PRIMARY KEY, name TEXT, hidden INTEGER, kind TEXT);
+CREATE TABLE moves (id INTEGER PRIMARY KEY, product_id INTEGER, seq INTEGER, store TEXT, source TEXT, at TEXT);
+CREATE INDEX moves_product ON moves (product_id, seq);
+""")
+# SQLite walks the whole (product_id, seq) index to filter by a column that is
+# not in front of it, and the plan says "SCAN m USING INDEX".
+joined = ("SELECT p.name, MAX(m.at) FROM moves m JOIN (SELECT * FROM products WHERE hidden = 0 AND kind <> 'x') p "
+          "ON p.id = m.product_id WHERE m.store = ? AND m.source LIKE 'web-%' GROUP BY p.name")
+index_scan = "SELECT product_id, at FROM moves WHERE store = ? ORDER BY product_id"
+plan = sq.plan(db, index_scan)
+check("index scan: the plan really is SCAN ... USING INDEX", any(d.startswith("SCAN moves USING INDEX") for d in plan), plan)
+hit = sq.missing_indexes(db, index_scan)
+check("index scan: a whole index read to filter is a missing index", [t for t, _ in hit] == ["moves"], (hit, plan))
+check("index scan: caught inside a join with a subquery", "moves" in [t for t, _ in sq.missing_indexes(db, joined)],
+      sq.plan(db, joined))
+check("index scan: an ordered read with no filter passes", sq.missing_indexes(db, "SELECT product_id FROM moves ORDER BY product_id") == [])
+db.execute("CREATE INDEX moves_store ON moves (store, source, product_id, at)")
+check("index scan: with the right index the join passes", sq.missing_indexes(db, joined) == [], sq.plan(db, joined))
+
+static_only = cfg("bad", routes=[])
+st = sq.check(static_only, ROOT)
+check("static: the missing index is caught with no route tested, with file and line",
+      [(s["table"], "handlers_bad.mjs:" in s.get("where", "")) for s in st["scans"]] == [("orders", True)], st["scans"])
+check("static: the same query seen by a route is one case, not two", len(bad["scans"]) == 1 and bad["scans"][0].get("where"), bad["scans"])
+broken = sq.check(cfg("bad", server={"start": "false", "url": "http://127.0.0.1:{port}", "timeout": 2}), ROOT)
+check("static: a server that does not start still reports the fixed SQL", len(broken["scans"]) == 1, broken)
+
+lit = sq.fixed_sql({"source": ["tests/cases/server/sql_literals.mjs"]}, ROOT)
+check("literals: string, template, + and exec found; regex exec and prose are not",
+      [q["sql"].split()[-1] for q in lit["queries"]] == ["a", "b", "c", "d"], lit)
+check("literals: SQL built at run time is only counted", lit["dynamic"] == 2, lit)
+
+q = "SELECT total FROM orders WHERE customer_id = ?"
+on_purpose = sq.check(cfg("bad", routes=[], exempt_queries=[{"sql": q, "reason": "nightly report"}]), ROOT)
+check("exempt_queries: a scan on purpose passes", on_purpose["scans"] == [] and on_purpose["errors"] == [], on_purpose)
+no_why = sq.check(cfg("bad", routes=[], exempt_queries=[{"sql": q}]), ROOT)
+check("exempt_queries: no reason is an error", any("reason" in e for e in no_why["errors"]), no_why["errors"])
+
+
+def due(until):
+    entry = {"table": "orders", "sql": q}
+    if until:
+        entry["until"] = until
+    return sq.check(cfg("bad", routes=[], mode="baseline", routes_command="true", source=["tests/cases/server/handlers_bad.mjs"],
+                        baseline={"scans": [entry]}), ROOT)
+
+
+check("deadline: a baseline scan without one is an error", any("without a deadline" in e for e in due(None)["errors"]), due(None)["errors"])
+check("deadline: a bad date is an error", any("without a deadline" in e for e in due("soon")["errors"]))
+future, past = due("2999-01-01"), due("2000-01-01")
+check("deadline: before it, tolerated and not overdue", future["baseline_scans"][0]["overdue"] is False, future)
+rc, out = panel(past, past)
+check("deadline: past it, the panel says so and stays yellow (never blocks)",
+      past["baseline_scans"][0]["overdue"] is True and rc == 0 and "1 overdue" in out and "overdue since 2000-01-01" in out, out)
+before_rule = {k: v for k, v in future.items() if k != "scan_rules"}
+before_rule["baseline_scans"] = []
+check("upgrade: cases found by the new rule may enter the baseline once", panel(future, before_rule)[0] == 0, panel(future, before_rule)[1])
+check("upgrade: after that the baseline may not grow", panel(future, dict(future, baseline_scans=[]))[0] == 1)
+
+entries = sq.baseline_entries(cfg("bad"), ROOT, 60)
+check("scans: prints today's cases as baseline entries with a deadline",
+      [e["table"] for e in entries] == ["orders"] and sq.deadline(entries[0]) is not None, entries)
 
 # --- lint: query inside a loop ---------------------------------------------------
 def lint(f):

@@ -224,7 +224,7 @@
      "Missing index"
     ],
     "name": "Missing index",
-    "means": "Every query seen in the tests goes through EXPLAIN QUERY PLAN with the repository's schema. Reading a whole table to find a few rows means an index is missing. Small tables can be exempted with a reason.",
+    "means": "Every query written in the code or seen in the tests goes through EXPLAIN QUERY PLAN with the repository's schema. Reading a whole table or a whole index to find a few rows means an index is missing. Small tables and queries that scan on purpose can be exempted with a reason; old cases have a deadline.",
     "rigor": "blocks"
    },
    {
@@ -645,7 +645,7 @@
      "Missing index"
     ],
     "name": "Falta índice",
-    "means": "Toda consulta vista nos testes passa pelo EXPLAIN QUERY PLAN com o esquema do repositório. Ler a tabela inteira para achar poucas linhas quer dizer que falta um índice. Tabela pequena por natureza pode ser isenta com motivo.",
+    "means": "Toda consulta escrita no código ou vista nos testes passa pelo EXPLAIN QUERY PLAN com o esquema do repositório. Ler a tabela ou o índice inteiro para achar poucas linhas quer dizer que falta um índice. Tabela pequena ou consulta que varre de propósito pode ser isenta com motivo; caso antigo tem prazo.",
     "rigor": "blocks"
    },
    {
