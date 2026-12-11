@@ -51,6 +51,8 @@ jobs:
           python3 tests/test_duplication_spec.py
           python3 tests/test_smells.py
           python3 tests/test_smells_spec.py
+          python3 tests/test_mutation.py
+          python3 tests/test_mutation_spec.py
       # Every tool runs on a small bad site and each problem must show up.
       - name: Security tools (pinned, SHA-256 checked)
         run: |
@@ -115,4 +117,12 @@ jobs:
           # The test site is bad on purpose and changes with the tests: this job
           # proves the action runs end to end, it does not gate the kit.
           fail-on-worse: "false"
+      # Mutation testing on its small fixture project (full mode: no pull request needed).
+      - uses: ./actions/mutation
+        with:
+          mode: full
+          mutation-paths: src/*.js
+          test-command: node --test test/*.test.js
+          working-directory: tests/mutation/fixture
+          budget-minutes: "5"
       - uses: ./actions/security
