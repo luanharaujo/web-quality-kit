@@ -3,6 +3,11 @@
 uses the kit's query counter, templates/server/d1_queries.ts).
 
   server_queries.py check [--config server-queries.json] [--root .] > server_queries.json
+  server_queries.py indexes --logs DIR... [--config server-queries.json] [--root .] [--min 1]
+      the index check on the SQL a test suite really ran: reads the "d1-sql"
+      lines the counter prints with DB_SQL_LOG=1 from the server logs. Exit 1
+      on a new case, or when fewer than --min queries were found (the logging
+      was not switched on)
   server_queries.py scans [--config server-queries.json] [--root .] [--days 60]
       the index cases of the fixed SQL, as baseline.scans entries (no server)
 
@@ -22,8 +27,8 @@ uses the kit's query counter, templates/server/d1_queries.ts).
    table is in exempt_tables or the query in exempt_queries (each with a
    reason), or in baseline.scans with a deadline ("until"); past it the panel
    says overdue.
-4. Safety: the counter must be the kit's own copy, and DB_QUERY_HEADERS may
-   never be set in a wrangler config (that would be production).
+4. Safety: the counter must be the kit's own copy, and DB_QUERY_HEADERS and
+   DB_SQL_LOG may never be set in a wrangler config (that would be production).
 
 The JSON written here is read by web_health.py (--server-queries).
 
@@ -90,7 +95,8 @@ SIZES = (3, 30)
 # Raised when the index rule finds more than before, so the first run on the new
 # rule is a first measure and not a baseline that grew.
 SCAN_RULES = 2
-LEAK_VAR = "DB_QUERY_HEADERS"
+LEAK_VARS = ("DB_QUERY_HEADERS", "DB_SQL_LOG")
+LOG_LINE = re.compile(r"d1-sql ([A-Za-z0-9+/]+={0,2})")
 
 
 # --- routes ------------------------------------------------------------------
@@ -371,6 +377,15 @@ def norm_sql(sql):
     return re.sub(r"\s+", " ", sql).strip()
 
 
+def sql_key(sql):
+    """What makes two SQL texts the same case: values written inline and the
+    length of a list of parameters change from run to run, the plan does not."""
+    s = re.sub(r"'(?:[^']|'')*'", "?", norm_sql(sql))
+    s = re.sub(r"\?\d+|\b\d+(?:\.\d+)?\b", "?", s)
+    s = re.sub(r"\?(?:\s*,\s*\?)+", "?", s)
+    return re.sub(r"\(\?\)(?:\s*,\s*\(\?\))+", "(?)", s)
+
+
 def fixed_sql(cfg, root):
     """SQL written as a fixed string in the source (tools/sql_literals.mjs)."""
     src = [d for d in cfg.get("source", []) if os.path.exists(os.path.join(root, d))]
@@ -396,13 +411,13 @@ def scan_cases(cfg, db, queries, today=None):
     time) is only counted; SQL that really ran (where = "") is an error."""
     today = today or datetime.date.today()
     small = {t.lower() for t in cfg.get("exempt_tables", {})}
-    on_purpose = {norm_sql(q.get("sql", "")) for q in cfg.get("exempt_queries", [])}
+    on_purpose = {sql_key(q.get("sql", "")) for q in cfg.get("exempt_queries", [])}
     base = cfg.get("baseline", {}).get("scans", []) if cfg.get("mode") == "baseline" else []
-    known = {(s["table"].lower(), norm_sql(s["sql"])): deadline(s) for s in base}
+    known = {(s["table"].lower(), sql_key(s["sql"])): deadline(s) for s in base}
     new, old, unexplained, seen = [], [], [], set()
     for q, where in queries:
-        text = norm_sql(q)
-        if text in on_purpose:
+        text, key = norm_sql(q), sql_key(q)
+        if key in on_purpose:
             continue
         try:
             hits = missing_indexes(db, q)
@@ -410,16 +425,16 @@ def scan_cases(cfg, db, queries, today=None):
             unexplained.append((text, where, str(e)))
             continue
         for table, detail in hits:
-            if table in small or (table, text) in seen:
+            if table in small or (table, key) in seen:
                 continue
-            seen.add((table, text))
+            seen.add((table, key))
             item = {"table": table, "sql": text, "plan": detail}
             if where:
                 item["where"] = where
-            if (table, text) not in known:
+            if (table, key) not in known:
                 new.append(item)
                 continue
-            until = known[(table, text)]
+            until = known[(table, key)]
             if until:
                 item["until"] = until.isoformat()
                 item["overdue"] = until < today
@@ -448,7 +463,7 @@ def same_file(a, b):
 
 
 def leaks(root):
-    """wrangler configs that set DB_QUERY_HEADERS (would reach production)."""
+    """(config, variable) for wrangler configs that set a test-only variable."""
     found = []
     for base, dirs, files in os.walk(root):
         dirs[:] = [d for d in dirs if d not in ("node_modules", ".git", ".wrangler")]
@@ -456,8 +471,8 @@ def leaks(root):
             if re.fullmatch(r"wrangler(\.[\w-]+)*\.(toml|json|jsonc)", f):
                 path = os.path.join(base, f)
                 with open(path, errors="replace") as fh:
-                    if LEAK_VAR in fh.read():
-                        found.append(os.path.relpath(path, root))
+                    text = fh.read()
+                found.extend((os.path.relpath(path, root), v) for v in LEAK_VARS if v in text)
     return sorted(found)
 
 
@@ -483,8 +498,8 @@ def check(cfg, root):
         err.append("counter: the app's copy of templates/server/d1_queries.ts was not found")
     elif not same_file(counter, TEMPLATE):
         err.append(f"counter: {cfg['counter']} differs from the kit's d1_queries.ts (copy it again, unchanged)")
-    for f in leaks(root):
-        err.append(f"{f} sets {LEAK_VAR}: the query headers must never reach production (use .dev.vars)")
+    for f, var in leaks(root):
+        err.append(f"{f} sets {var}: it is for local tests and must never reach production (use .dev.vars)")
 
     tested = {route_key(r["route"]) for r in cfg.get("routes", [])}
     exempt = {route_key(k) for k in cfg.get("exempt", {})}
@@ -599,6 +614,59 @@ def baseline_entries(cfg, root, days):
     return [{"table": c["table"], "sql": c["sql"], "until": until} for c in new]
 
 
+def logged_sql(paths):
+    """The distinct SQL in the "d1-sql" lines of these files and folders."""
+    found = set()
+    for path in paths:
+        if os.path.isdir(path):
+            files = [os.path.join(base, f) for base, _, names in os.walk(path) for f in names]
+        else:
+            files = [path] if os.path.isfile(path) else []
+        for name in files:
+            with open(name, errors="replace") as fh:
+                for line in fh:
+                    for token in LOG_LINE.findall(line):
+                        try:
+                            found.add(base64.b64decode(token, validate=True).decode())
+                        except ValueError:  # a line cut in half by a killed server
+                            continue
+    return sorted(found)
+
+
+def indexes_report(cfg, root, paths, minimum):
+    """(markdown, ok) of the index check on the SQL the tests ran."""
+    ran = logged_sql(paths)
+    errors = config_errors(cfg)
+    errors += [f"{f} sets {v}: it must never reach production" for f, v in leaks(root)]
+    if len(ran) < minimum:
+        errors.append(f"only {len(ran)} queries found in the logs (at least {minimum} expected): is the "
+                      f"server started with DB_SQL_LOG=1 and are its logs in the folder given?")
+    try:
+        db = schema_db(root, cfg["migrations"])
+    except (KeyError, OSError, sqlite3.Error) as e:
+        errors.append(f"migrations: {e}")
+        new, old, unexplained = [], [], []
+    else:
+        new, old, unexplained = scan_cases(cfg, db, [(q, "") for q in ran])
+    ok = not errors and not new
+    late = [c for c in old if c.get("overdue")]
+    out = [f"## {'🟢' if ok and not late else '🟡' if ok else '🔴'} Indexes of the SQL the tests ran", "",
+           f"{len(ran)} distinct queries · {len(new)} new cases · {len(old)} in the baseline "
+           f"({len(late)} overdue) · {len(unexplained)} not readable", ""]
+    out += [f"- 🔴 {e}" for e in errors]
+    out += [f"- 🔴 `{c['table']}`: {c['plan']} · `{c['sql']}`" for c in new]
+    out += [f"- 🟡 overdue since {c['until']}: `{c['table']}` · `{c['sql'][:160]}`" for c in late]
+    if unexplained:
+        out += ["", "<details><summary>Not readable with the migrations' schema</summary>", ""]
+        out += [f"- `{text[:160]}`: {why}" for text, _, why in unexplained[:40]] + ["", "</details>"]
+    if new:
+        until = (datetime.date.today() + datetime.timedelta(days=60)).isoformat()
+        entries = [{"table": c["table"], "sql": c["sql"], "until": until} for c in new]
+        out += ["", "Add the index. For an old case, an entry for `baseline.scans`:", "", "```json",
+                json.dumps(entries, ensure_ascii=False, indent=2), "```"]
+    return "\n".join(out) + "\n", ok
+
+
 def main():
     p = argparse.ArgumentParser()
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -609,15 +677,27 @@ def main():
     s.add_argument("--config", default="server-queries.json")
     s.add_argument("--root", default=".")
     s.add_argument("--days", type=int, default=60)
+    i = sub.add_parser("indexes")
+    i.add_argument("--config", default="server-queries.json")
+    i.add_argument("--root", default=".")
+    i.add_argument("--logs", nargs="+", required=True)
+    i.add_argument("--min", type=int, default=1)
     a = p.parse_args()
     root = os.path.abspath(a.root)
     try:
         with open(os.path.join(root, a.config)) as f:
             cfg = json.load(f)
     except (OSError, json.JSONDecodeError) as e:
+        if a.cmd != "check":
+            print(f"{a.config}: {e}", file=sys.stderr)
+            return 1
         print(json.dumps({"mode": "absolute", "routes": [], "uncovered": [], "baseline_routes": [], "scans": [],
                           "baseline_scans": [], "indexes": False, "errors": [f"{a.config}: {e}"]}))
         return 0
+    if a.cmd == "indexes":
+        report, ok = indexes_report(cfg, root, a.logs, a.min)
+        print(report)
+        return 0 if ok else 1
     if a.cmd == "scans":
         print(json.dumps(baseline_entries(cfg, root, a.days), ensure_ascii=False, indent=2))
         return 0

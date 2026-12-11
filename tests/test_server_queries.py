@@ -361,6 +361,48 @@ entries = sq.baseline_entries(cfg("bad"), ROOT, 60)
 check("scans: prints today's cases as baseline entries with a deadline",
       [e["table"] for e in entries] == ["orders"] and sq.deadline(entries[0]) is not None, entries)
 
+# --- indexes of the SQL a test suite ran (1.37.0) ---------------------------------
+import base64  # noqa: E402
+
+logs = tempfile.mkdtemp()
+
+
+def write_log(name, *queries):
+    with open(os.path.join(logs, name), "w") as f:
+        f.write("[wrangler:info] GET /x 200 OK\n")
+        f.writelines(f"d1-sql {base64.b64encode(s.encode()).decode()}\n" for s in queries)
+
+
+def run_indexes(config, *extra):
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "c.json")
+    json.dump(config, open(path, "w"))
+    p = subprocess.run([sys.executable, os.path.join(S, "server_queries.py"), "indexes", "--config", path,
+                        "--root", ROOT, "--logs", logs, *extra], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+by_customer = "SELECT total FROM orders WHERE customer_id = ?"
+write_log("a.log", by_customer, "SELECT id FROM orders WHERE id IN (?, ?)")
+rc, out = run_indexes(cfg("bad"))
+check("tests' SQL: a query without an index fails", rc == 1 and by_customer in out and "2 distinct queries" in out, out)
+rc, out = run_indexes(cfg("good"))
+check("tests' SQL: with the index it passes", rc == 0 and "0 new cases" in out, out)
+rc, out = run_indexes(cfg("good"), "--min", "50")
+check("tests' SQL: fewer queries than expected fails (logging off)", rc == 1 and "DB_SQL_LOG" in out, out)
+listed = cfg("bad", mode="baseline", baseline={"scans": [{"table": "orders", "sql": by_customer, "until": "2999-01-01"}]})
+rc, out = run_indexes(listed)
+check("tests' SQL: a case in the baseline passes", rc == 0 and "1 in the baseline" in out, out)
+write_log("b.log", "SELECT x FROM made_at_run_time WHERE y = ?")
+rc, out = run_indexes(listed)
+check("tests' SQL: a table the migrations do not have is listed, not failed", rc == 0 and "made_at_run_time" in out, out)
+check("same case: inline values and the length of a parameter list do not matter",
+      sq.sql_key("SELECT a FROM t WHERE k IN (?1, ?2, ?3) AND d > '2026-01-01' LIMIT 50")
+      == sq.sql_key("SELECT a FROM t WHERE k IN (?) AND d > 'x' LIMIT 10"))
+check("same case: another column is another case",
+      sq.sql_key("SELECT a FROM t WHERE k = ?") != sq.sql_key("SELECT a FROM t WHERE j = ?"))
+check("same case: rows of a multi-row insert", sq.sql_key("INSERT INTO t VALUES (?,?),(?,?)") == sq.sql_key("INSERT INTO t VALUES (?, ?)"))
+
 # --- lint: query inside a loop ---------------------------------------------------
 def lint(f):
     p = subprocess.run(["node", os.path.join(ROOT, "tools", "query_in_loop.mjs"), ROOT, f], capture_output=True, text=True)

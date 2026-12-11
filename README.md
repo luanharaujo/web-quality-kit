@@ -118,6 +118,22 @@ export default { fetch: (req, env, ctx) => withQueryCount(req, env, (env) => han
 5. **Pagination:** with more rows than a page, each list route called with `?limit=10` must return exactly 10 items and a next cursor or page (`next`, `cursor`, `next_cursor`...), and with no limit, or with a limit far above the cap, it must stop at the cap (default 50; refusing that limit with 400 or 422 also passes). The cap calls add `?_rows=<n>` so a response cache cannot answer with the old rows; an API that refuses unknown parameters sets `pagination.cache_buster` to `""`. A tested list that does not page by nature (a grouped summary) goes in `pagination.exempt` with a reason, also in absolute mode. Settings in `pagination`. Baseline: `baseline.unpaged`.
 6. **Time limit on external calls:** every `fetch` to another host needs `signal: AbortSignal.timeout(ms)` up to `fetch_timeout.max_ms` (default 10 s) or an AbortController's signal. A binding (`env.API.fetch`), a relative URL and a host in `fetch_timeout.internal_hosts` are internal. `fetch(new Request(url, init))` reads like `fetch(url, init)`, and a Worker forwarding its own incoming request (`return fetch(request)` in its `fetch` handler) is not flagged. A protocol-relative URL (`//host/x`) is external, and the timeout may be a literal, a simple expression (`60 * 1000`) or a `const` in the same file; any other expression is not checked against `max_ms`. A PR that stops running a part main measured (for example by removing `source`) is red. Baseline: `baseline.fetch` (file and line text).
 
+### Indexes of everything the tests run (`actions/db-indexes`)
+
+The static pass above does not see SQL built at run time. An end-to-end suite does:
+
+1. Start the test servers with `DB_SQL_LOG=1` (for example `wrangler dev --var DB_SQL_LOG:1`; never in a wrangler config) and keep their output in a folder.
+2. After the tests, in the same job:
+
+```yaml
+- uses: luanharaujo/web-quality-kit/actions/db-indexes@<sha> # vX.Y.Z
+  with:
+    logs: ${{ runner.temp }}/server-logs
+    min-queries: "50"   # fails if the logging stopped working
+```
+
+Same rule, exemptions and `baseline.scans` as above (inline values and the length of a parameter list never make a new case). The job summary lists each new case with the entry to paste. Only requests through `fetch` are seen, not cron or queue handlers.
+
 These are rules, not comparisons: they fail on the first run and with `fail-on-worse: "false"`. Since 1.17.0 a list route that answers a redirect (3xx) fails: the check no longer follows it, so test the final path.
 
 **Upgrading the kit in a repository that already runs `server-queries`:** the check requires the app's `d1_queries.ts` to be identical to the kit's, so a new kit version that changes it (1.11.0 does: the route template in the log) is red until the file is copied again. Version 1.36.0 finds more index cases: run `server_queries.py scans`, fix or exempt what you can, put the rest in `baseline.scans`, and give every old entry an `until`; the panel treats that first run as a new measure. A pull request that only bumps the kit version is not enough: it must also copy `templates/server/d1_queries.ts` and, in baseline mode, list today's cases of any new rule (`baseline.unpaged`, `baseline.fetch` in 1.11.0). Read the cases from the first red run.

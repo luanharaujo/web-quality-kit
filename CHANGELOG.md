@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.37.0
+
+- New `actions/db-indexes`: index check of every SQL an end-to-end suite ran, from the lines the query counter prints with `DB_SQL_LOG=1` (localhost only). Fails when no query was collected.
+- **The app's copy of `d1_queries.ts` must be copied again.** `DB_SQL_LOG` in a wrangler config is an error.
+
 ## 1.36.0
 
 - Index check (`server-queries`): a scan of a whole index in a query with `WHERE` is now a missing index. Before, any `SCAN ... USING INDEX` passed, although it reads every row.

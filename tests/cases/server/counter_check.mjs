@@ -41,6 +41,19 @@ let seen = null
 await withQueryCount(new Request('http://127.0.0.1/x'), env, handler, { log: () => {}, onQueries: (_, q) => { seen = q } })
 check('onQueries gets every query with its SQL', seen && seen.length === 4 && seen.every((q) => typeof q.sql === 'string' && q.ms >= 0))
 
+const printed = []
+const realLog = console.log
+console.log = (l) => printed.push(String(l))
+await withQueryCount(new Request('https://api.example.com/x'), { DB: db, DB_SQL_LOG: '1' }, handler, { log: () => {} })
+const fromProd = printed.length
+await withQueryCount(new Request('http://127.0.0.1/x'), { DB: db }, handler, { log: () => {} })
+const withoutVar = printed.length
+for (let i = 0; i < 2; i++) await withQueryCount(new Request('http://127.0.0.1/x'), { DB: db, DB_SQL_LOG: '1' }, handler, { log: () => {} })
+console.log = realLog
+check('SQL log: never on a production host nor without the variable', fromProd === 0 && withoutVar === 0, JSON.stringify(printed))
+const texts = printed.map((l) => Buffer.from(l.replace(/^d1-sql /, ''), 'base64').toString())
+check('SQL log: on localhost with the variable, each distinct SQL once', texts.length === 4 && texts.includes('SELECT v FROM t WHERE id = ?'), JSON.stringify(texts))
+
 const quiet = []
 await withQueryCount(new Request('https://api.example.com/health'), env, async () => new Response('ok'), { log: (l) => quiet.push(l) })
 check('a request with no query logs nothing', quiet.length === 0)
