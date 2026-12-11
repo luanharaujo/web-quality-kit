@@ -638,9 +638,6 @@ def indexes_report(cfg, root, paths, minimum):
     ran = logged_sql(paths)
     errors = config_errors(cfg)
     errors += [f"{f} sets {v}: it must never reach production" for f, v in leaks(root)]
-    if len(ran) < minimum:
-        errors.append(f"only {len(ran)} queries found in the logs (at least {minimum} expected): is the "
-                      f"server started with DB_SQL_LOG=1 and are its logs in the folder given?")
     try:
         db = schema_db(root, cfg["migrations"])
     except (KeyError, OSError, sqlite3.Error) as e:
@@ -648,6 +645,13 @@ def indexes_report(cfg, root, paths, minimum):
         new, old, unexplained = [], [], []
     else:
         new, old, unexplained = scan_cases(cfg, db, [(q, "") for q in ran])
+    # Only what was really checked counts: a wrong migrations folder would
+    # otherwise leave every query unread and the result green.
+    read = len(ran) - len(unexplained)
+    if read < minimum:
+        errors.append(f"only {read} of {len(ran)} queries in the logs could be checked (at least {minimum} "
+                      f"expected): is the server started with DB_SQL_LOG=1, are its logs in the folder given, "
+                      f"and is \"migrations\" the right folder?")
     ok = not errors and not new
     late = [c for c in old if c.get("overdue")]
     out = [f"## {'🟢' if ok and not late else '🟡' if ok else '🔴'} Indexes of the SQL the tests ran", "",

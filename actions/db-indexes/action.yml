@@ -5,13 +5,13 @@ description: >
   the tests with the folder that holds it.
 inputs:
   logs:
-    description: Folder (or files) with the output of the servers the tests started.
+    description: A folder (or one file) with the output of the servers the tests started.
     required: true
   config:
     description: The repository's server-queries.json (migrations, exemptions, baseline).
     default: server-queries.json
   min-queries:
-    description: Fewer distinct queries than this fails, so the check cannot turn off unnoticed.
+    description: Fewer distinct queries checked than this fails, so the check cannot turn off unnoticed.
     default: "1"
 runs:
   using: composite
