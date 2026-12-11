@@ -1,0 +1,28 @@
+name: db-indexes
+description: >
+  Index check of every SQL a test suite ran. Start the server of the tests with
+  DB_SQL_LOG=1 (never in a wrangler config), keep its output, and run this after
+  the tests with the folder that holds it.
+inputs:
+  logs:
+    description: Folder (or files) with the output of the servers the tests started.
+    required: true
+  config:
+    description: The repository's server-queries.json (migrations, exemptions, baseline).
+    default: server-queries.json
+  min-queries:
+    description: Fewer distinct queries than this fails, so the check cannot turn off unnoticed.
+    default: "1"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        KIT: ${{ github.action_path }}/../..
+        LOGS: ${{ inputs.logs }}
+        CONFIG: ${{ inputs.config }}
+        MIN: ${{ inputs.min-queries }}
+      run: |
+        set -o pipefail
+        python3 "$KIT/scripts/server_queries.py" indexes --config "$CONFIG" --root "$PWD" --min "$MIN" --logs "$LOGS" \
+          | tee -a "$GITHUB_STEP_SUMMARY"
