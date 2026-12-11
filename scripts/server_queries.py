@@ -306,7 +306,10 @@ def scopes(sql):
     """The text of each parenthesis level on its own, nested ones left out, so
     a WHERE can be matched with the FROM it filters."""
     done, open_ = [], [[]]
-    for ch in re.sub(r"'(?:[^']|'')*'", "''", sql):
+    # Strings and comments in one pass: a quote in a comment opens no string,
+    # and "--" inside a string opens no comment.
+    bare = re.sub(r"'(?:[^']|'')*'|--[^\n]*|/\*[\s\S]*?\*/", lambda m: "''" if m[0][0] == "'" else " ", sql)
+    for ch in bare:
         if ch == "(":
             open_[-1].append(" () ")
             open_.append([])

@@ -9,7 +9,7 @@ import path from 'node:path'
 import ts from 'typescript'
 
 const CALLS = new Set(['prepare', 'exec'])
-const SQL = /^\s*(?:(?:--[^\n]*\n|\/\*[\s\S]*?\*\/)\s*)*(select|with|insert|update|delete|replace)\b/i
+const SQL = /^(select|with|insert|update|delete|replace)\b/i
 const EXT = /\.(m|c)?(j|t)sx?$/
 const SKIP = new Set(['node_modules', '.git', '.wrangler', 'dist', 'build', 'coverage'])
 
@@ -28,6 +28,18 @@ function files(dir) {
     else if (EXT.test(e.name) && !/\.(test|spec)\./.test(e.name) && !e.name.endsWith('.d.ts')) out.push(p)
   }
   return out
+}
+
+// Skips leading comments one at a time (a single regex for this backtracks badly).
+function isSql(text) {
+  let rest = text.trimStart()
+  while (rest.startsWith('--') || rest.startsWith('/*')) {
+    const close = rest.startsWith('--') ? '\n' : '*/'
+    const end = rest.indexOf(close, 2)
+    if (end < 0) return false
+    rest = rest.slice(end + close.length).trimStart()
+  }
+  return SQL.test(rest)
 }
 
 function fixed(node) {
@@ -51,7 +63,7 @@ for (const dir of dirs) {
         const text = fixed(node.arguments[0])
         if (text === null) {
           if (node.expression.name.text === 'prepare') dynamic += 1
-        } else if (SQL.test(text)) {
+        } else if (isSql(text)) {
           const { line } = sf.getLineAndCharacterOfPosition(node.arguments[0].getStart(sf))
           queries.push({ file: path.relative(root, file), line: line + 1, sql: text })
         }

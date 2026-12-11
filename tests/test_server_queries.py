@@ -310,6 +310,10 @@ db.execute("DROP INDEX moves_store")
 check("index scan: a filter inside the subquery that reads the table counts",
       "moves" in [t for t, _ in sq.missing_indexes(db, nested)], sq.plan(db, nested))
 
+commented = "SELECT product_id, at FROM moves -- the store's (rows\nWHERE store = ? AND source <> 'x' ORDER BY product_id"
+check("index scan: a quote or parenthesis in a comment does not hide the WHERE",
+      "moves" in [t for t, _ in sq.missing_indexes(db, commented)], (sq.plan(db, commented), sq.scopes(commented)))
+
 static_only = cfg("bad", routes=[])
 st = sq.check(static_only, ROOT)
 check("static: the missing index is caught with no route tested, with file and line",
