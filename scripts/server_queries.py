@@ -302,11 +302,38 @@ def plan(db, sql):
     raise sqlite3.ProgrammingError("too many parameters")
 
 
+def scopes(sql):
+    """The text of each parenthesis level on its own, nested ones left out, so
+    a WHERE can be matched with the FROM it filters."""
+    done, open_ = [], [[]]
+    for ch in re.sub(r"'(?:[^']|'')*'", "''", sql):
+        if ch == "(":
+            open_[-1].append(" () ")
+            open_.append([])
+        elif ch == ")" and len(open_) > 1:
+            done.append("".join(open_.pop()))
+        else:
+            open_[-1].append(ch)
+    return done + ["".join(s) for s in open_]
+
+
+def filtered(sql, name):
+    """Does the SELECT (or UPDATE, DELETE) that reads this table have a WHERE?"""
+    reads = re.compile(rf"\b(?:from|join|update)\s+[\w\"`\[\].]*\b{re.escape(name)}\b|,\s*{re.escape(name)}\b", re.I)
+    return any(reads.search(s) and re.search(r"\bwhere\b", s, re.I) for s in scopes(sql))
+
+
+def partial_indexes(db, tables):
+    return {r[1] for t in tables for r in db.execute(f'PRAGMA index_list("{t}")') if r[4]}
+
+
 def missing_indexes(db, sql):
     """Tables read in full where an index would do: a bare SCAN when the query
     filters (WHERE) or when it is not the first table read (a join), a SCAN of
-    a whole index when the query filters (it reads every row all the same; a
-    SEARCH is what narrows), and any automatic index SQLite builds on the fly."""
+    a whole index when the SELECT reading that table filters (it reads every
+    row all the same; a SEARCH is what narrows) unless the index is partial
+    (it only holds the rows asked for), and any automatic index SQLite builds
+    on the fly."""
     tables = {r[0].lower() for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     # The plan names a table by its alias when it has one (FROM orders o).
     alias = {t: t for t in tables}
@@ -315,6 +342,7 @@ def missing_indexes(db, sql):
         if t in tables and a:
             alias[a.lower()] = t
     filters = re.search(r"\bwhere\b", sql, re.I) is not None
+    partial = partial_indexes(db, tables)
     found, reads = [], 0
     for detail in plan(db, sql):
         m = re.match(r"(SCAN|SEARCH) (\S+)(?: AS \S+)?(.*)", detail)
@@ -326,8 +354,13 @@ def missing_indexes(db, sql):
         reads += 1
         if "AUTOMATIC" in rest:
             found.append((table, detail))
-        elif verb == "SCAN" and (filters or ("USING" not in rest and reads > 1)):
-            found.append((table, detail))
+        elif verb == "SCAN" and "USING" not in rest:
+            if filters or reads > 1:
+                found.append((table, detail))
+        elif verb == "SCAN":
+            index = re.search(r"INDEX (\S+)", rest)
+            if not (index and index.group(1) in partial) and filtered(sql, m.group(2)) | filtered(sql, table):
+                found.append((table, detail))
     return found
 
 
@@ -432,7 +465,7 @@ def check(cfg, root):
            # lint failed has no numbers for it, so the PR's run is a first measure.
            "measured": {"routes": True, "scans": False, "unpaged": False, "fetch": False},
            "unpaged": [], "baseline_unpaged": [], "fetch": [], "baseline_fetch": [],
-           "scan_rules": SCAN_RULES, "static": {"fixed": 0, "dynamic": 0, "unexplained": 0}}
+           "scan_rules": SCAN_RULES, "static": {"fixed": 0, "dynamic": 0, "unexplained": 0}, "unexplained": []}
     err = out["errors"]
     if out["mode"] not in ("absolute", "baseline"):
         err.append(f"mode must be absolute or baseline, not {out['mode']!r}")
@@ -509,6 +542,7 @@ def check(cfg, root):
         for text, where, why in unexplained:
             if where:
                 out["static"]["unexplained"] += 1
+                out["unexplained"].append(where)
             else:
                 err.append(f"EXPLAIN failed for {text[:120]}: {why}")
         # With the server down the SQL it would have run is missing: not a measure.

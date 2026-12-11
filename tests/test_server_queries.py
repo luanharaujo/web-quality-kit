@@ -297,6 +297,19 @@ check("index scan: an ordered read with no filter passes", sq.missing_indexes(db
 db.execute("CREATE INDEX moves_store ON moves (store, source, product_id, at)")
 check("index scan: with the right index the join passes", sq.missing_indexes(db, joined) == [], sq.plan(db, joined))
 
+db.executescript("CREATE INDEX products_live ON products (name) WHERE hidden = 0;")
+live = "SELECT id FROM products WHERE hidden = 0 ORDER BY name"
+check("index scan: reading a partial index that holds just those rows passes",
+      any("products_live" in d for d in sq.plan(db, live)) and sq.missing_indexes(db, live) == [], sq.plan(db, live))
+inner = ("SELECT product_id, (SELECT COUNT(*) FROM products p WHERE p.id = m.product_id) FROM moves m "
+         "ORDER BY product_id LIMIT 20")
+check("index scan: a WHERE only in a subquery of another table does not count",
+      sq.missing_indexes(db, inner) == [], (sq.missing_indexes(db, inner), sq.plan(db, inner)))
+nested = "SELECT (SELECT MAX(at) FROM (SELECT at, seq FROM moves WHERE seq > 1 ORDER BY product_id)) AS x"
+db.execute("DROP INDEX moves_store")
+check("index scan: a filter inside the subquery that reads the table counts",
+      "moves" in [t for t, _ in sq.missing_indexes(db, nested)], sq.plan(db, nested))
+
 static_only = cfg("bad", routes=[])
 st = sq.check(static_only, ROOT)
 check("static: the missing index is caught with no route tested, with file and line",
@@ -336,6 +349,9 @@ before_rule = {k: v for k, v in future.items() if k != "scan_rules"}
 before_rule["baseline_scans"] = []
 check("upgrade: cases found by the new rule may enter the baseline once", panel(future, before_rule)[0] == 0, panel(future, before_rule)[1])
 check("upgrade: after that the baseline may not grow", panel(future, dict(future, baseline_scans=[]))[0] == 1)
+
+odd = dict(past, unexplained=["a.ts:3"])
+check("static: fixed SQL that cannot be explained shows in the panel", "a.ts:3" in panel(odd, odd)[1])
 
 entries = sq.baseline_entries(cfg("bad"), ROOT, 60)
 check("scans: prints today's cases as baseline entries with a deadline",

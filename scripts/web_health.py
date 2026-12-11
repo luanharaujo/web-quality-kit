@@ -705,6 +705,11 @@ def server_rows(s, bs, row, details):
                   lambda x: f"`{x['table']}`: {x['plan']} · `{x['sql'][:120]}`"
                   + (f" {x['where']}" if x.get("where") else "")
                   + (" · " + T("overdue since {date}").format(date=x["until"]) if x.get("overdue") else ""))
+    if s.get("unexplained"):
+        details.extend([f"<details><summary>{T('Fixed SQL the index check could not read')}: "
+                        f"{len(s['unexplained'])}</summary>", ""])
+        details.extend(f"- 🟡 `{w}`" for w in s["unexplained"][:40])
+        details.extend(["", "</details>", ""])
     if "unpaged" in s and s["routes"]:
         tolerated("baseline_unpaged", SERVER_LABELS["unpaged"], s["unpaged"], s["baseline_unpaged"],
                   lambda r: f"`{r['route']}`: {r.get('problem', '')}")
