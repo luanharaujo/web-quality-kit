@@ -44,6 +44,11 @@
 #                   (scripts/server_queries.py: N+1 with 3 vs 30 rows, list routes
 #                   without that test, missing indexes) and the query-in-a-loop
 #                   lint (warning only) on its "source" folders. Empty = off
+#   SMELLS          "warn" or "gate" = code smells in TS/JS (tools/smells.mjs): an error
+#                   thrown away around a write (empty catch, .catch(() => null)) and
+#                   performance.now() mixed with Date.now(). "gate": only new cases
+#                   (not on main) fail. Empty = off
+#   SMELLS_PATHS    folders or files for it, space separated (default: LINT_PATHS)
 #   AUTH_CONFIG     the repository's login declaration (default .quality/auth.json):
 #                   login policy check (scripts/auth_check.py); always on, a login
 #                   found without a declaration fails. "off" works only in the kit's
@@ -294,6 +299,18 @@ fi
 if [[ "${DATA_GUARD:-}" == "true" ]]; then
   python3 "$KIT/scripts/data_guard.py" --root "$PWD" > "$OUT/data.json"
   args+=(--data "$OUT/data.json")
+fi
+
+if [[ -n "${SMELLS:-}" ]]; then
+  [[ "$SMELLS" == "warn" || "$SMELLS" == "gate" ]] \
+    || { echo "::error::smells must be warn or gate, not '$SMELLS'"; exit 1; }
+  log "Code smells (error thrown away around a write, mixed clocks)"
+  read -r -a smell_src <<< "${SMELLS_PATHS:-${LINT_PATHS:-}}"
+  [[ ${#smell_src[@]} -gt 0 ]] || { echo "::error::smells needs smells-paths (or lint-paths)"; exit 1; }
+  node "$KIT/tools/smells.mjs" "$PWD" "${smell_src[@]}" > "$OUT/smells.json" \
+    || { echo "::error::smells.mjs did not run"; exit 1; }
+  args+=(--smells "$OUT/smells.json" --smells-mode "$SMELLS")
+  end
 fi
 
 # Short fixed test time limits (CI floor 30 s): always on, warning only.

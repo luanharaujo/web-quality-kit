@@ -317,6 +317,22 @@
     "name": "Duplicated code (jscpd)",
     "means": "How much of the code is copied: the share of duplicated lines and the clones, plus helper functions declared under the same name in 3 or more files. A copy has to be fixed in every place. It only warns, unless the repository turned the gate on.",
     "rigor": "warns"
+   },
+   {
+    "match": [
+     "Error thrown away around a write"
+    ],
+    "name": "Error thrown away around a write",
+    "means": "An empty catch, or .catch(() => null), around a write (database run/batch, a put or delete on a binding, a POST/PUT/PATCH/DELETE fetch), a database read or another call: the failure disappears and the code goes on as if it worked. Log it, rethrow it, or mark a deliberate case with // tolerant-read: <reason>. Only cases main did not have block, and only when the check runs in gate mode.",
+    "rigor": "blocks"
+   },
+   {
+    "match": [
+     "performance.now() mixed with Date.now()"
+    ],
+    "name": "performance.now() mixed with Date.now()",
+    "means": "The monotonic clock (performance.now) and the wall clock (Date.now, new Date) in one subtraction, sum or comparison: the numbers have different origins, so the result means nothing. Use one clock per calculation. Only cases main did not have block, and only when the check runs in gate mode.",
+    "rigor": "blocks"
    }
   ],
   "glossary": [
@@ -750,6 +766,24 @@
     "name": "Código duplicado (jscpd)",
     "means": "Quanto do código é cópia: a parte de linhas duplicadas e os clones, mais funções auxiliares declaradas com o mesmo nome em 3 ou mais arquivos. Uma cópia precisa ser corrigida em todos os lugares. Só avisa, a menos que o repositório ligue o bloqueio.",
     "rigor": "warns"
+   },
+   {
+    "match": [
+     "Erro engolido em gravação",
+     "Error thrown away around a write"
+    ],
+    "name": "Erro engolido em gravação",
+    "means": "Um catch vazio, ou .catch(() => null), em volta de uma gravação (run/batch no banco, put ou delete num binding, fetch POST/PUT/PATCH/DELETE), de uma leitura do banco ou de outra chamada: a falha some e o código segue como se tivesse dado certo. Registre o erro, relance, ou marque um caso de propósito com // tolerant-read: <motivo>. Só caso que a main não tinha bloqueia, e só quando a checagem roda no modo gate.",
+    "rigor": "blocks"
+   },
+   {
+    "match": [
+     "performance.now() misturado com Date.now()",
+     "performance.now() mixed with Date.now()"
+    ],
+    "name": "performance.now() misturado com Date.now()",
+    "means": "O relógio monotônico (performance.now) e o relógio de parede (Date.now, new Date) numa mesma subtração, soma ou comparação: os números têm origens diferentes, então o resultado não quer dizer nada. Use um relógio por conta. Só caso que a main não tinha bloqueia, e só quando a checagem roda no modo gate.",
+    "rigor": "blocks"
    }
   ],
   "glossary": [
