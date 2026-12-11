@@ -43,6 +43,11 @@ fails even on the first run and with --no-fail):
     switched on in a wrangler config, the server did not answer).
 A database query inside a loop (--query-loop) only warns.
 
+Code smells (--smells, from tools/smells.mjs): an error thrown away around a
+write and performance.now() mixed with Date.now(). Mode "warn" only shows
+them; mode "gate" fails on a case main did not have (same file, rule and line
+text), and the cases main already had only warn. The first run never fails.
+
 Logs and request ids of a server (--observability, from
 server_observability.py; always a rule, like the database checks):
   - a configuration error (helper not the kit's copy, server did not answer);
@@ -399,6 +404,12 @@ def collect(a):
         m["query_loop"] = json.load(open(a.query_loop))
     if a.timeouts:
         m["timeouts"] = json.load(open(a.timeouts))
+    if a.smells:
+        # tools/smells.mjs: one list of cases, split by rule into one metric each.
+        m["swallowed_error"], m["mixed_clock"] = [], []
+        for c in json.load(open(a.smells)):
+            m["swallowed_error" if c["rule"] == "swallowed-error" else "mixed_clock"].append(c)
+        m["smells_meta"] = {"mode": a.smells_mode}
     if a.knip:
         try:
             m["knip"] = knip_cases(a.knip)
@@ -512,9 +523,13 @@ CASE_METRICS = [("eslint", "Lint (ESLint)"), ("tsc", "Types (strict tsc)"),
                 ("query_loop", "Database query inside a loop (warning only)"),
                 ("cache", "Cache headers"), ("fonts", "Fonts"), ("images", "Images"),
                 ("knip", "Unused code and dependencies (knip)"),
-                ("timeouts", "Short test time limit (warning only)")]
+                ("timeouts", "Short test time limit (warning only)"),
+                ("swallowed_error", "Error thrown away around a write"),
+                ("mixed_clock", "performance.now() mixed with Date.now()")]
 SITE_RULES = ("cache", "fonts", "images")
 WARN_ONLY = {"modern", "query_loop", "timeouts"}
+# Code smells: only new cases fail, and only with smells mode "gate"; "warn" never fails.
+SMELLS = {"swallowed_error", "mixed_clock"}
 SERVER_LABELS = {"config": "Database check: configuration",
                  "n1": "Database queries per list (3 vs 30 rows)",
                  "uncovered": "List routes without the 3-vs-30 test",
@@ -999,7 +1014,7 @@ def compare(a):
             # Cases of a rule main did not run are baseline: they warn, never fail.
             new = [c for c in new if not unmeasured(c, base_scope)]
         old = len(cases) - len(new)
-        gate = name not in WARN_ONLY
+        gate = name not in WARN_ONLY and not (name in SMELLS and head.get("smells_meta", {}).get("mode") != "gate")
         ok = not (new and gate)
         vs = "—" if first or not known else arrow(len(cases) - len(base[name]), higher_is_better=False)
         extra = " (" + T("{n} new").format(n=len(new)) + ")" if new else ""
@@ -1241,6 +1256,8 @@ def main():
     c.add_argument("--server-queries", help="server_queries.py check output")
     c.add_argument("--query-loop", help="tools/query_in_loop.mjs output (cases)")
     c.add_argument("--timeouts", help="timeout_check.py output (cases)")
+    c.add_argument("--smells", help="tools/smells.mjs output (cases)")
+    c.add_argument("--smells-mode", choices=["warn", "gate"], default="warn")
     c.add_argument("--knip", help="knip --reporter json output")
     c.add_argument("--knip-mode", choices=["absolute", "baseline"], default="baseline")
     c.add_argument("--duplication", help="duplication.py check output")

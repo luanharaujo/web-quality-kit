@@ -118,6 +118,17 @@ inputs:
       a warning for queries inside a loop. The app wraps env.DB with the kit's
       templates/server/d1_queries.ts. Empty = off.
     default: ""
+  smells:
+    description: >
+      Code smells in TS/JS: an error thrown away around a write (an empty catch,
+      or .catch(() => null) on a write, a database read or any call; a deliberate
+      one carries "// tolerant-read: <reason>") and performance.now() mixed with
+      Date.now() in one expression. "warn" only shows them; "gate" fails on a case
+      main did not have (cases main already had only warn). Empty = off.
+    default: ""
+  smells-paths:
+    description: Folders or files the smells check reads (space separated). Empty = lint-paths.
+    default: ""
   auth-config:
     description: >
       The repository's login declaration. The login check is always on: a login
@@ -204,6 +215,8 @@ runs:
         TEST_COMMAND: ${{ inputs.test-command }}
         DATA_GUARD: ${{ inputs.data-guard }}
         SERVER_QUERIES: ${{ inputs.server-queries }}
+        SMELLS: ${{ inputs.smells }}
+        SMELLS_PATHS: ${{ inputs.smells-paths }}
         AUTH_CONFIG: ${{ inputs.auth-config }}
         AUTH_DYNAMIC: ${{ inputs.auth-dynamic }}
         OBSERVABILITY: ${{ inputs.observability }}
