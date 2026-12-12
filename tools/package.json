@@ -22,6 +22,12 @@
   "overrides": {
     "linkinator": {
       "glob": "14.0.6"
+    },
+    "typed-rest-client": {
+      "qs": "6.16.2"
+    },
+    "@stryker-mutator/core": {
+      "minimatch": "11.0.10"
     }
   }
 }
