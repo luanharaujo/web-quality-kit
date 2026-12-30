@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.40.0
+
+- Login check: new method `google_oidc` (sign in with Google, for a site open to the public) with the route kinds `oauth_start` and `oauth_callback`, the only two that need no Turnstile. Rule A8 reads the source: the request (fixed scopes, PKCE S256, constant `redirect_uri`), the order in the callback (rate limit, state, exchange, claims, D1), the `iss`, `aud`, `exp` and `nonce` claims, no Google token stored or logged, `invocation_logs: false`, and a fake login kept out of production. It follows Hono routes, sub-apps and middleware. Template: `templates/auth-google.json`.
+- The server checks do not cover these two routes yet: each needs the `no_dynamic:<route>` exception.
+- Nothing changes for a repository that does not declare `google_oidc`.
+
 ## 1.37.0
 
 - New `actions/db-indexes`: index check of every SQL an end-to-end suite ran, from the lines the query counter prints with `DB_SQL_LOG=1` (localhost only). Fails when no query was collected.

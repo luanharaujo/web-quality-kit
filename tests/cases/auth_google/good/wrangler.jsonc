@@ -1,0 +1,21 @@
+{
+  // Production; previews run src/preview.ts.
+  "name": "example",
+  "main": "src/index.ts",
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": false },
+  },
+  "vars": {
+    "GOOGLE_CLIENT_ID": "example.apps.googleusercontent.com",
+    "GOOGLE_REDIRECT_URI": "https://example.org/auth/google/callback",
+  },
+  "ratelimits": [{ "name": "RATELIMIT", "namespace_id": "1001", "simple": { "limit": 20, "period": 60 } }],
+  "d1_databases": [{ "binding": "DB", "database_name": "example", "database_id": "00000000-0000-0000-0000-000000000000" }],
+  "env": {
+    "preview": {
+      "main": "src/preview.ts",
+      "vars": { "GOOGLE_REDIRECT_URI": "http://localhost:8787/auth/google/callback" },
+    },
+  },
+}

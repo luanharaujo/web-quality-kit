@@ -1,0 +1,14 @@
+name = "example"
+main = "src/index.ts"
+
+[vars]
+GOOGLE_CLIENT_ID = "example.apps.googleusercontent.com"
+GOOGLE_CLIENT_SECRET = "example-not-a-secret"
+GOOGLE_OIDC_URL = "https://login.example.net"
+
+[observability]
+enabled = true
+
+[[ratelimits]]
+name = "RATELIMIT"
+namespace_id = "1001"

@@ -752,7 +752,8 @@ def server_rows(s, bs, row, details):
 AUTH_LABELS = {"A0": "Login: declaration (.quality/auth.json)", "A1": "Login A1: method and password",
                "A2": "Login A2: cheap filter before the costly step", "A3": "Login A3: Turnstile on the server",
                "A4": "Login A4: same answer for known and unknown", "A5": "Login A5: never lock the owner out",
-               "A6": "Login A6: attempt event without personal data"}
+               "A6": "Login A6: attempt event without personal data",
+               "A8": "Login A8: sign in with Google"}
 
 
 def auth_rows(x, bx, row, details):
@@ -832,7 +833,7 @@ def auth_rows(x, bx, row, details):
             details += [f"- 🟡 `{f['where']}`: {f['msg']} ({T('baseline')})" for f in tol if f not in gr]
             details += ["", "</details>", ""]
     if not hard and x["login"] and not x.get("delegated_to"):
-        row(True, False, T("Login (policy A0-A7)"), T("all checked"), T("none failing"), "—")
+        row(True, False, T("Login (policy A0-A8)" if x.get("google") else "Login (policy A0-A7)"), T("all checked"), T("none failing"), "—")
     return hard
 
 

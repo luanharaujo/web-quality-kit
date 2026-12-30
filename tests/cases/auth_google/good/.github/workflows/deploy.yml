@@ -1,0 +1,14 @@
+name: deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - run: bash scripts/check_bundle.sh
+      - run: npx wrangler deploy
+      - name: The fake login is not in production
+        run: test "$(curl -s -o /dev/null -w '%{http_code}' -X POST https://example.org/preview/enter)" = 404
