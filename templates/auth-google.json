@@ -4,12 +4,12 @@
   "identifier": "sub",
   "source": ["src"],
   "fake_login": {"file": "src/preview.ts", "marker": "fake-login-CHANGE-ME", "route": "/preview/enter"},
+  "server": {
+    "start": "npx wrangler dev --local --ip 127.0.0.1 --port {port} --var GOOGLE_OIDC_URL:{google_url} --var GOOGLE_CLIENT_SECRET:kit-test-secret",
+    "url": "http://127.0.0.1:{port}"
+  },
   "routes": [
     {"route": "GET /auth/google", "kind": "oauth_start"},
     {"route": "GET /auth/google/callback", "kind": "oauth_callback"}
-  ],
-  "exceptions": [
-    {"hatch": "no_dynamic:GET /auth/google", "reason": "covered by the repository's own tests", "approved_by": "who approved it", "date": "YYYY-MM-DD"},
-    {"hatch": "no_dynamic:GET /auth/google/callback", "reason": "covered by the repository's own tests", "approved_by": "who approved it", "date": "YYYY-MM-DD"}
   ]
 }
