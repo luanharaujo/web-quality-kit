@@ -21,6 +21,10 @@ Static rules (read the source, no server):
   A5  no account lock and no global ceiling (COUNT over a whole table)
   A6  the route logs a `login_attempt` event without phone, e-mail, IP,
       user agent, code or hash, and has no console.* with such data
+  A8  "Sign in with Google" (method "google_oidc", only for a site open to the
+      public), in the routes of kind "oauth_start" and "oauth_callback": see
+      auth_google.py. Only these two kinds need no Turnstile (A3). The server
+      checks do not cover them yet: both need the `no_dynamic:<route>` exception
 Dynamic rules (run the server declared in "server" against a local siteverify
 that answers like Cloudflare's public test keys; every route with "body"). The
 app reads TURNSTILE_SECRET and TURNSTILE_VERIFY_URL (default Cloudflare's):
@@ -72,6 +76,7 @@ from email.parser import BytesParser
 from email.policy import HTTP
 from urllib.parse import parse_qs
 
+import auth_google
 from server_run import ci_floor
 
 SRC_EXT = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".sql", ".py", ".swift"}
@@ -87,8 +92,8 @@ MAINTENANCE = re.compile(r"^/(?:[^/]+/)?(?:scripts|ops)/")
 SERVES = re.compile(r"""export\s+default\s*\{|\bcreateServer\(|\b(?:Deno|Bun)\.serve\(|"""
                     r"""\baddEventListener\(\s*['"]fetch|\b(?:app|router)\.(?:get|post|put|delete|all)\(\s*['"`]/""")
 MAX_BYTES = 1024 * 1024
-KINDS = {"login", "signup", "verify", "pair"}
-METHODS = {"passkey", "whatsapp_code", "email_code", "password"}
+KINDS = {"login", "signup", "verify", "pair"} | auth_google.KINDS
+METHODS = {"passkey", "whatsapp_code", "email_code", "password", auth_google.METHOD}
 
 TURNSTILE_TEST = {"pass": "1x0000000000000000000000000000000AA",
                   "fail": "2x0000000000000000000000000000000AA",
@@ -363,6 +368,17 @@ class Findings:
         self.items.append({"rule": rule, "id": fid, "where": where, "msg": msg})
 
 
+class Once:
+    """Findings of an unrolled handler: a helper called many times is one finding."""
+    def __init__(self, fnd):
+        self.fnd, self.seen = fnd, set()
+
+    def add(self, rule, subject, where, msg):
+        if (rule, subject, where) not in self.seen:
+            self.seen.add((rule, subject, where))
+            self.fnd.add(rule, subject, where, msg)
+
+
 def wrangler_ratelimits(root):
     names = set()
     for fn in ("wrangler.toml", "wrangler.json", "wrangler.jsonc"):
@@ -514,16 +530,27 @@ def code_only(args):
     return STRING.sub(keep, args)
 
 
-def check_route(r, cfg, root, srcs, bindings, fnd):
+def d1_pattern(cfg):
+    return re.compile(D1_USE.pattern + ("|" + "|".join(re.escape(x) + r"\(" for x in cfg["d1_calls"]) if cfg.get("d1_calls") else ""))
+
+
+def check_route(r, cfg, root, srcs, bindings, fnd, flats=None):
+    """`flats`: the unrolled handlers of an OAuth route, read instead of its own lines."""
     name = r["route"]
-    where_all = regions(r, root, srcs)
+    if flats is None:
+        where_all = [(lambda pos, file=file, line=line, text=text: f"{file}:{line + text.count(chr(10), 0, pos)}", text)
+                     for file, line, text in regions(r, root, srcs)]
+    else:
+        where_all = [(f.where, auth_google.no_alias(f.text[:f.main])) for f in flats]
     if not where_all:
         fnd.add("A0", f"handler:{name}", ".quality/auth.json",
                 f"handler of {name} not found in the source (add \"handler\": \"file:function\")")
         return
-    d1 = re.compile(D1_USE.pattern + ("|" + "|".join(re.escape(x) + r"\(" for x in cfg["d1_calls"]) if cfg.get("d1_calls") else ""))
-    for file, line, text in where_all:
-        loc = f"{file}:{line}"
+    d1 = d1_pattern(cfg)
+    if flats is not None:
+        fnd = Once(fnd)
+    for at, text in where_all:
+        loc = at(0)
         lim = None
         for m in RL_CALL.finditer(text):
             if not bindings or m.group(1).split(".")[-1] in bindings or "env" in text[max(0, m.start() - 6):m.start()]:
@@ -545,7 +572,7 @@ def check_route(r, cfg, root, srcs, bindings, fnd):
             fnd.add("A6", name, loc, "the route does not log a `login_attempt` event")
         for m in CONSOLE.finditer(text):
             if PRIVATE_NAME.search(code_only(call_args(text, m.end()))):
-                fnd.add("A6", f"console:{name}", f"{file}:{line + text.count(chr(10), 0, m.start())}",
+                fnd.add("A6", f"console:{name}", at(m.start()),
                         "console.* with phone, e-mail, IP, user agent, code or hash in a login route")
         for m in re.finditer(r"login_attempt", text):
             brace = text.rfind("{", max(0, m.start() - 200), m.start())
@@ -556,7 +583,7 @@ def check_route(r, cfg, root, srcs, bindings, fnd):
             keys += re.findall(r"[{,]\s*([A-Za-z_]\w*)\s*(?=[,}]|$)", near)  # `{ phone, ip }`
             bad = sorted({k.lower() for k in keys if PRIVATE_NAME.fullmatch(k)})
             if bad:
-                fnd.add("A6", f"event:{name}:{','.join(bad)}", f"{file}:{line + text.count(chr(10), 0, m.start())}",
+                fnd.add("A6", f"event:{name}:{','.join(bad)}", at(m.start()),
                         "login_attempt event with " + ", ".join(bad) + " (the event carries no personal data)")
 
 
@@ -689,6 +716,7 @@ def shape_errors(cfg):
     need(isinstance(cfg.get("exceptions", []), list), "exceptions", "a list")
     for key in ("server", "turnstile", "password_exception"):
         need(key not in cfg or isinstance(cfg[key], dict), key, "an object")
+    need(isinstance(cfg.get("fake_login", False), dict) or cfg.get("fake_login", False) is False, "fake_login", "an object or false")
     routes = cfg.get("routes", [])
     need(isinstance(routes, list) and all(isinstance(r, dict) for r in routes), "routes", "a list of objects")
     if not errs:
@@ -763,14 +791,14 @@ def check_delegated(cfg, root, srcs, fnd):
 
 
 def check_config(cfg):
-    errs = []
+    errs = auth_google.check_config(cfg) if cfg.get("login") is not False else []
     if cfg.get("login") is False:
         return errs
     if cfg.get("mode") not in ("absolute", "baseline"):
         errs.append("mode must be \"absolute\" or \"baseline\"")
     ms = cfg.get("methods")
     if not ms or not set(ms) <= METHODS:
-        errs.append("methods must list passkey, whatsapp_code, email_code and/or password")
+        errs.append("methods must list passkey, whatsapp_code, email_code, google_oidc and/or password")
     if not cfg.get("identifier"):
         errs.append("identifier is missing (telefone, email, credential, ...)")
     for r in cfg.get("routes") or []:
@@ -828,8 +856,12 @@ def static(cfg, root, declared):
                         f"route {path} looks like a login or sign-up route and is not declared (routes, or ignore_paths for a page)")
     bindings = wrangler_ratelimits(root)
     check_password(cfg, root, srcs, fnd)
+    google = auth_google.METHOD in cfg["methods"] and auth_google.Check(
+        cfg, root, srcs, fnd, code, SKIP_DIRS, d1_pattern(cfg), local_guard)
     for r in cfg["routes"]:
-        check_route(r, cfg, root, srcs, bindings, fnd)
+        check_route(r, cfg, root, srcs, bindings, fnd, google.flat(r) if google and r["kind"] in auth_google.KINDS else None)
+    if google:
+        google.run()
     if any(r.get("public", True) for r in cfg["routes"]) and not bindings:
         fnd.add("A2", "binding", "wrangler", "no `ratelimits` binding declared in wrangler (toml/json/jsonc)")
     check_turnstile_impl(cfg, root, srcs, fnd)
@@ -996,7 +1028,7 @@ SEED_TIMEOUT = 300
 
 def dynamic(cfg, root):
     res, errors = [], []
-    routes = [r for r in cfg["routes"] if r.get("body")]
+    routes = [r for r in cfg["routes"] if r.get("body") and r["kind"] not in auth_google.KINDS]
     if not cfg.get("server") or not routes:
         return res, errors
     if cfg.get("seed"):
@@ -1181,7 +1213,8 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
     if declared and own and not errors:
         if run_dynamic is False and repo and repo != KIT_REPO:
             esc.append("auth-dynamic:false")
-        esc += [f"no_dynamic:{r['route']}" for r in cfg["routes"] if not (cfg.get("server") and r.get("body"))]
+        # The server checks do not cover the OAuth routes yet: `server` and `body` prove nothing there.
+        esc += [f"no_dynamic:{r['route']}" for r in cfg["routes"] if r["kind"] in auth_google.KINDS or not (cfg.get("server") and r.get("body"))]
     # Every switch needs a registered exception; web_health.py also fails a
     # switch from "absolute" to "baseline" against main.
     for e in esc:
@@ -1205,6 +1238,8 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
     if declared and delegated(cfg) and REPO_NAME.fullmatch(cfg.get("delegated_to") or ""):
         extra = {"delegated_to": cfg["delegated_to"],
                  "step_up": [f for f in cfg.get("step_up") or [] if STEP_UP_PATH.fullmatch(f)]}
+    if declared and own and not errors and auth_google.METHOD in cfg["methods"]:
+        extra["google"] = True
     return {**extra, "declared": declared, "mode": mode, "errors": errors, "findings": failing,
             "tolerated": tolerated, "baseline": baseline, "checks": dyn,
             "login": bool(declared and cfg.get("login") is not False) or bool(findings),
