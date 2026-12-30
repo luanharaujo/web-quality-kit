@@ -26,8 +26,6 @@
     "typed-rest-client": {
       "qs": "6.16.2"
     },
-    "@stryker-mutator/core": {
-      "minimatch": "11.0.10"
-    }
+    "minimatch": "11.0.25"
   }
 }
