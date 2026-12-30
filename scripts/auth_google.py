@@ -438,6 +438,9 @@ class Source:
 
 # --- the unrolled handler ------------------------------------------------------------
 
+SETS = re.compile(r"\b(?:const|let|var)\s+(?:([A-Za-z_$][\w$]*)|\{)|(?<=[;{}\n" + SEP + r"])\s*([A-Za-z_$][\w$]*)\s*=(?![=>])")
+
+
 class Scope:
     """One unrolled call, or a file-level value; `at` is where its text is in the file."""
 
@@ -454,8 +457,9 @@ class Flat:
         self.src = src
         self.t, self.m, self.size = [], [], 0
         self.marks = []  # (position, file, offset)
-        self.scopes = []
+        self.scopes, self.at_open, self.opens, self.outer = [], {}, [], {}
         self.values = {}
+        self.names, self.indexed = {}, 0
         self.root = self.current = self._scope(None, file, False, start)
         self._range(file, start, end, 0, ())
         self.root.close = self.main = self.size
@@ -464,6 +468,25 @@ class Flat:
     def _join(self):
         self.text, self.mask = "".join(self.t), "".join(self.m)
         self.t, self.m = [self.text], [self.mask]
+        # Which scope is inside which, and where each name gets a value.
+        around = []
+        for s in self.scopes[len(self.opens):]:
+            while around and around[-1].close < s.open:
+                around.pop()
+            self.outer[s] = around[-1] if around else self.root
+            self.opens.append(s.open)
+            self.at_open[s.open] = s
+            around.append(s)
+        for x in SETS.finditer(self.mask, self.indexed):
+            if x.group(1):
+                self.names.setdefault(x.group(1), []).append((x.start(1), x.end(1), "declared"))
+            elif x.group(2):
+                self.names.setdefault(x.group(2), []).append((x.start(2), x.end(), "assigned"))
+            else:
+                k = match(self.mask, x.end() - 1)
+                for name in set(re.findall(r"[A-Za-z_$][\w$]*", self.mask[x.end():k])):
+                    self.names.setdefault(name, []).append((x.start(), x.end(), "pattern"))
+        self.indexed = len(self.mask)
 
     def _scope(self, parent, file, local, at):
         s = Scope(parent, file, local, at)
@@ -485,7 +508,7 @@ class Flat:
             self._emit(self.src.text(f)[a:b], self.src.mask(f)[a:b], f, a)
 
     def where(self, pos):
-        i = bisect_right(self.marks, pos, key=lambda x: x[0]) - 1
+        i = bisect_right([x[0] for x in self.marks], pos) - 1
         if i < 0:
             return "?"
         at, f, off = self.marks[i]
@@ -594,10 +617,7 @@ class Flat:
 
     def scope_at(self, pos):
         """The scope a position reads its names from, and up to where."""
-        best = self.root
-        for s in self.scopes:
-            if s.open <= pos <= s.close and s is not self.root and (best is self.root or s.open >= best.open):
-                best = s
+        best = self._owner(pos)
         while best is not self.root and best.open <= pos < best.sep:  # an argument belongs to the caller
             pos, best = best.open, best.parent or self.root
         return best, pos
@@ -605,23 +625,20 @@ class Flat:
     def find(self, name, pos):
         """(start, end, property) of the value a name has at a position."""
         s, at = self.scope_at(pos)
-        word = re.escape(name)
-        rx = re.compile(r"\b(?:const|let|var)\s+(?:(" + word + r")(?![\w$])|\{)|(?<=[;{}\n" + SEP + r"])\s*(" + word
-                        + r")\s*=(?![=>])")
+        places = self.names.get(name, [])
         while s:
             found = None
-            for x in rx.finditer(self.mask, s.open, min(at, s.close)):
-                owner = self._owner(x.end())
-                if owner is not s:
+            for start, end, how in places:
+                if not s.open <= start < min(at, s.close) or self._owner(end) is not s:
                     continue
                 prop = None
-                if x.group(1):
-                    a = value_start(self.mask, x.end(1), s.close)
-                elif x.group(2):
-                    a = x.end()
+                if how == "declared":
+                    a = value_start(self.mask, end, s.close)
+                elif how == "assigned":
+                    a = end
                 else:
-                    k = match(self.mask, x.end() - 1)
-                    y = re.search(r"(?:([\w$]+)\s*:\s*)?(?<![\w$.])" + word + r"(?![\w$])(?!\s*:)", self.mask[x.end():k])
+                    k = match(self.mask, end - 1)
+                    y = re.search(r"(?:([\w$]+)\s*:\s*)?(?<![\w$.])" + re.escape(name) + r"(?![\w$])(?!\s*:)", self.mask[end:k])
                     if not y:
                         continue
                     prop = y.group(1) or name
@@ -639,11 +656,11 @@ class Flat:
         return self._file_value(name, s.file, s.at) if s else None
 
     def _owner(self, pos):
-        best = self.root
-        for s in self.scopes:
-            if s.open <= pos <= s.close and (best is self.root or s.open >= best.open):
-                best = s
-        return best
+        """The innermost scope that holds a position."""
+        s = self.scopes[max(0, bisect_right(self.opens, pos) - 1)]
+        while s is not self.root and s.close < pos:
+            s = self.outer[s]
+        return s
 
     def _file_value(self, name, f, at):
         d = self.src.lookup(f, name, at)
@@ -738,7 +755,7 @@ class Flat:
                 if call and not member:
                     q = match(m, call.end() - 1, b)
                     if m[q + 1:q + 2] == OPEN:
-                        s = next(s for s in self.scopes if s.open == q + 1)
+                        s = self.at_open[q + 1]
                         p = self._property(s.close + 1, b)
                         out |= self.returns(s, p, seen)
                         i = s.close + 1
@@ -868,7 +885,7 @@ class Flat:
         for x in re.finditer(r"(?<![\w$])(" + name + r")\s*" + GENERIC + r"\(", self.mask[:end]):
             q = match(self.mask, x.end() - 1)
             if self.mask[q + 1:q + 2] == OPEN:
-                s = next(s for s in self.scopes if s.open == q + 1)
+                s = self.at_open[q + 1]
                 args = []
                 for y in re.finditer(r"\blet\s+(?:[\w$]+|\{[^}]*\})\s*=\s*\(", self.mask[s.open:s.sep]):
                     k = s.open + y.end() - 1
@@ -962,7 +979,21 @@ class Routes:
                 if m[x.start()] != ".":
                     continue
                 p = m.index("(", x.start(1))
+                if not self.registers(f, p):
+                    continue
                 self.items.append((f, self.owner(f, x.start()), x.group(3), x.start(), match(m, p) + 1))
+
+    def registers(self, f, p):
+        """`get("/x", ..., handler)` of a router; not a client's or a Map's `get("/x")`."""
+        m = self.src.mask(f)
+        args = split_args(m, p + 1, match(m, p))
+        if len(args) < 2:
+            return False
+        last = m[args[-1][0]:args[-1][1]].strip()
+        if last[:1] in ("{", "[", '"', "'", "`"):
+            return False
+        d = re.fullmatch(r"[\w$]+", last) and self.src.lookup(f, last, p)
+        return not (d and not d.fn and m[d.expr[0]:d.expr[1]].strip()[:1] in ("{", "[") and d.file == f)
 
     def owner(self, f, pos):
         m = self.src.mask(f)
@@ -1227,7 +1258,7 @@ def plain(flat, a, b, seen=()):
             q = match(m, call.end() - 1)
             if m[q + 1:q + 2] != OPEN:
                 return None
-            s = next(s for s in flat.scopes if s.open == q + 1)
+            s = flat.at_open[q + 1]
             back = [y.end() for y in re.finditer(r"\breturn\b", m[s.sep:s.close])]
             value = (s.sep + back[0], expr_end(m, s.sep + back[0], s.close)) if len(back) == 1 else None
             i = s.close + 1

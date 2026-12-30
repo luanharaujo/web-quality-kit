@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 S = os.path.join(ROOT, "scripts")
@@ -349,6 +350,17 @@ put(root, G, INLINE.replace("aud !== CLIENT", 'aud !== "other"'))
 check("caught there: another audience", ids(run(root)) == {f"A8:aud:{BACK}"}, ids(run(root)))
 put(root, G, INLINE.replace('const SITE = "https://example.org"', 'const SITE = "http://example.org"'))
 check("caught there: redirect_uri without https", ids(run(root)) == {f"A8:redirect-uri:{x}" for x in (START, BACK)}, ids(run(root)))
+
+for what, text in [("a client's call", 'axios.get("/auth/google");'), ("a client's call with options", 'const o = { t: 1 };\nclient.get("/auth/google/callback", o);'),
+                   ("a client's call with an object", 'client.get("/auth/google", { t: 1 });'), ("a Map", 'const a = map.get("/auth/google/callback");')]:
+    root = app()
+    put(root, "src/client.ts", text + "\n")
+    check(f"passes: {what} is not a route", run(root)["findings"] == [], run(root)["findings"])
+root = app(("src/app.ts", "  return app;", '  app.get("/auth/google/callback", async (c) => c.text("ok"));\n  return app;'))
+check("caught: the same route registered twice, the second one without the rules", f"A8:exchange:{BACK}" in ids(run(root)), ids(run(root)))
+t0 = time.process_time()
+root = app((G, IN, IN + "".join(f"  const v{i} = code + {i};\n" for i in range(2000))))
+check("a long handler does not take minutes", run(root)["findings"] == [] and time.process_time() - t0 < 30, time.process_time() - t0)
 
 PLAIN = '''import { start, callback } from "./auth/handlers";
 export default {
