@@ -25,6 +25,21 @@ from urllib.parse import urlsplit
 METHOD = "google_oidc"
 START, CALLBACK = "oauth_start", "oauth_callback"
 KINDS = {START, CALLBACK}
+# A sign in (not an integration with Google's APIs): the authorization address
+# and the "openid" scope in the same file.
+class Undeclared:
+    address = re.compile(r"accounts\.google\.com/o/oauth2")
+    scope = re.compile(r"""["'`+\s=]openid\b""")
+
+    def finditer(self, text):
+        if "accounts.google.com" in text and self.scope.search(text):
+            yield from self.address.finditer(text)
+
+    def search(self, text):
+        return next(self.finditer(text), None)
+
+
+UNDECLARED = Undeclared()
 # The only address override: the local Google of the tests.
 OVERRIDE = "GOOGLE_OIDC_URL"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -551,6 +566,10 @@ class Flat:
             p = c.end() - 1
             q = match(m, p, b)
             args = split_args(m, p + 1, q)
+            listed = []  # `get("/x", [limit, handler])`: each item is an argument too
+            for x, y in args:
+                a = re.compile(r"\s*").match(m, x, y).end()
+                listed += split_args(m, a + 1, match(m, a, y)) if m[a:a + 1] == "[" else [(x, y)]
             method = space is None and m[max(0, c.start() - 80):c.start()].rstrip()[-1:] == "."  # `x.y.name(`: only its arguments are read
             d = None
             if not method and self.size < MAX_FLAT and depth < MAX_DEPTH:
@@ -563,7 +582,7 @@ class Flat:
                 self._call(d, f, args, depth, stack)
             else:
                 pos = p + 1
-                for x, y in args:
+                for x, y in (listed if method else args):
                     self._copy(f, pos, x)
                     self._range(f, x, y, depth, stack)
                     # A function handed over by name (route handler, middleware, callback): its body, in its turn.
@@ -857,6 +876,9 @@ class Flat:
             if condition is not None:
                 a = match(m, condition) + 1
                 b = match(m, a + len(m[a:]) - len(m[a:].lstrip())) if m[a:a + 80].lstrip()[:1] == "{" else expr_end(m, a, s.close)
+                leaves = self._leaves(a, b, s)
+                if not leaves and not self._assigns(a, b, s):
+                    return False
                 # In a function that was called, leaving it is not enough: what its caller does counts.
                 if s is self.root or m[s.open - 1] != ")" or re.search(r"\bthrow\b", m[a:b]):
                     return True
@@ -877,6 +899,39 @@ class Flat:
             if s is self.root or s.parent is None:
                 return True
             pos = s.open - 1  # the value the function returns: what does its caller do with it?
+        return False
+
+    def _leaves(self, a, b, s):
+        """Whether an `if` with the body a:b changes what happens next: it (or
+        its `else`) leaves, or the sign-in itself is inside it."""
+        m = self.mask
+        blocks = [(a, b)]
+        other = re.compile(r"\s*\}?\s*;?\s*else\b\s*").match(m, b)
+        if other:
+            i = other.end()
+            blocks.append((i, match(m, i) if m[i:i + 1] == "{" else expr_end(m, i, s.close)))
+        for x, y in blocks:
+            own, i = "", x
+            while i < y:  # a `return` of a called function does not leave this one
+                if m[i] == OPEN:
+                    own += " throw " if re.search(r"\bthrow\b", m[i:match(m, i, y)]) else " "
+                    i = match(m, i, y) + 1
+                    continue
+                own += m[i]
+                i += 1
+            if re.search(r"\b(?:return|throw)\b", own):
+                return True
+        end = blocks[-1][1]
+        return any(SESSION.search(self.text[x:y]) for x, y in blocks) and not SESSION.search(self.text[end:s.close])
+
+    def _assigns(self, a, b, s):
+        """`if (bad) ok = false;`: whether the name it sets decides something later."""
+        m = self.mask
+        for x in re.finditer(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*=(?![=>])", m[a:b]):
+            name, after = x.group(1), a + x.end()
+            for y in re.finditer(r"(?<![\w$.])" + re.escape(name) + r"(?![\w$])", m[after:s.close]):
+                if after + y.start() > b and self.decides(after + y.start()):
+                    return True
         return False
 
     def calls(self, name, end=None):
@@ -990,10 +1045,22 @@ class Routes:
         if len(args) < 2:
             return False
         last = m[args[-1][0]:args[-1][1]].strip()
-        if last[:1] in ("{", "[", '"', "'", "`"):
+        if last[:1] == "[":
+            return self.functions(f, last, p)
+        if last[:1] in ("{", '"', "'", "`"):
             return False
         d = re.fullmatch(r"[\w$]+", last) and self.src.lookup(f, last, p)
-        return not (d and not d.fn and m[d.expr[0]:d.expr[1]].strip()[:1] in ("{", "[") and d.file == f)
+        if d and not d.fn and d.file == f:
+            value = m[d.expr[0]:d.expr[1]].strip()
+            return self.functions(f, value, p) if value[:1] == "[" else value[:1] != "{"
+        return True
+
+    def functions(self, f, value, p):
+        """Whether a list holds functions: a list of middleware and handler."""
+        if re.search(r"=>|\bfunction\b", value):
+            return True
+        found = (self.src.lookup(f, n, p) for n in re.findall(r"(?<![\w$.])[A-Za-z_$][\w$]*", value))
+        return any(d and d.fn for d in found)
 
     def owner(self, f, pos):
         m = self.src.mask(f)
@@ -1117,6 +1184,9 @@ def settings(root, f, code):
 # --- the rules -------------------------------------------------------------------------------
 
 TOKENS = r"(?:access|refresh|id)_?token"
+# What a sign-in leaves behind: a cookie or a stored session.
+SESSION = re.compile(r"\bset(?:Signed)?Cookie\s*\(|set-cookie|\.\s*(?:prepare|put)\s*\(", re.I)
+GOOGLE_FILE = re.compile(r"googleapis\.com|accounts\.google\.com|\bGOOGLE_")
 TOKEN = re.compile(r"\b" + TOKENS + r"\b", re.I)
 TOKEN_COLUMN = re.compile(r"\b(?:access_token|refresh_token|id_token)\b\s+(?:text|varchar|blob|char)\b|"
                           r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE)\b[^;\"'`]*\b(?:access_token|refresh_token|id_token)\b", re.I)
@@ -1356,6 +1426,7 @@ class Check:
         self.conf = {f: settings(root, f, code) for f in self.wranglers}
         self.callbacks = [r["route"].split(" ", 1)[-1] for r in cfg["routes"] if r.get("kind") == CALLBACK]
         self.flats = {}
+        self.reported = set()
 
     def flat(self, r):
         if r["route"] not in self.flats:
@@ -1534,7 +1605,7 @@ class Check:
         else:
             pos = states[0][0]
             if not any(flat.decides(c[0]) for c in states):
-                say("ignored-state", "the state is compared, but nothing is decided by the result", pos)
+                say("ignored-state", "the state is compared, but nothing is decided by the result (a refusal returns or throws)", pos)
             if limiter is None or limiter > pos:
                 say("order-ratelimit", "the rate limit must come first in the callback, before the state is compared", pos)
             if exchange and pos > exchange[0]:
@@ -1677,7 +1748,11 @@ class Check:
             if x:
                 self.add(f"browser-token:{f}", f"{f}:{text.count(chr(10), 0, x.start()) + 1}",
                          "an id_token that comes through the browser (Google button, One Tap) is refused: only the token endpoint's answer counts")
-        for f in self.src.files:
+        flats = [flat for r in self.cfg["routes"] if r.get("kind") in KINDS for flat in self.flat(r)]
+        # Another integration's token is not Google's: only the files of this sign-in.
+        mine = {f for flat in flats for _, f, _ in flat.marks}
+        mine |= {f for f in self.src.files if GOOGLE_FILE.search(self.src.text(f))}
+        for f in (f for f in self.src.files if f in mine):
             m, text = self.src.mask(f), self.src.text(f)
             # Other names for a token, and the names of the whole answer.
             holders = {(x.group(1), self.owner(f, x.group(1), x.start()))
@@ -1690,9 +1765,34 @@ class Check:
                 bad = TOKEN.search(args) or any(re.search(r"(?<![\w$.])" + re.escape(h) + r"(?![\w$])(?!\s*[?!]?\.)", args) and o == self.owner(f, h, x.start()) for h, o in holders) \
                     or any(re.search(r"(?<![\w$.])" + re.escape(h) + r"(?![\w$])", args) and o == self.owner(f, h, x.start()) for h, o in alias)
                 if bad:
+                    self.reported.add(f"A8:token-kept:{f}")
                     self.add(f"token-kept:{f}", f"{f}:{self.line(f, x.start())}",
                              "a Google token (or the whole answer of the token endpoint) goes to a store, a cookie or a log: use the claims and drop it")
                     break
+        for flat in flats:
+            self.renamed(flat)
+
+    def renamed(self, flat):
+        """A token handed to a function that calls it by another name."""
+        m, names = flat.mask, set()
+        for x in re.finditer(r"\b(?:let|const|var)\s+([\w$]+)\s*=\s*\(?\s*(?:(?:[\w$]+\s*[?!]?\.\s*)+" + TOKENS
+                             + r"|([\w$]+))\s*(?=[);\n])", m, re.I):
+            name, source = x.group(1), x.group(2)
+            if source and not (source in names or TOKEN.fullmatch(source)):
+                continue
+            names.add(name)
+            s = flat._owner(x.start())
+            for y in SINK.finditer(m, x.end(), s.close):
+                args = m[y.end():match(m, y.end() - 1)]
+                if re.search(r"(?<![\w$.])" + re.escape(name) + r"(?![\w$])(?!\s*(?:[?!]?\.|:))", args):
+                    where = flat.where(y.start())
+                    file = where.rsplit(":", 1)[0]
+                    if f"A8:token-kept:{file}" in self.reported:
+                        return
+                    self.reported.add(f"A8:token-kept:{file}")
+                    self.add(f"token-kept:{file}", where,
+                             f"a Google token, here called `{name}`, goes to a store, a cookie or a log: use the claims and drop it")
+                    return
 
     def owner(self, f, name, pos):
         """Which variable a name is at a position: the same name in another function is another one."""
@@ -1815,10 +1915,26 @@ class Check:
             if fn.endswith((".yml", ".yaml")):
                 out.append(re.sub(r"(?m)^\s*#.*$|\s#\s.*$", "", self._raw(os.path.join(folder, fn))))
         called = "\n".join(out)
+        scripts = []
         for dp, dns, fns in os.walk(self.root):
             dns[:] = [d for d in dns if d not in ("node_modules", ".git", "dist", "build", ".wrangler")]
             if "package.json" in fns:
-                called += self._raw(os.path.join(dp, "package.json"))
+                try:
+                    found = json.loads(self._raw(os.path.join(dp, "package.json"))).get("scripts")
+                except (ValueError, AttributeError):
+                    continue
+                scripts += [(k, v) for k, v in (found or {}).items() if isinstance(v, str)]
+        ran, more = set(), True
+        while more:
+            more = False
+            for i, (name, command) in enumerate(scripts):
+                base = re.sub(r"^(?:pre|post)(?=.)", "", name)
+                asked = any(re.search(r"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*?(?<![\w:-])" + re.escape(n) + r"(?![\w:-])", called)
+                            for n in {name, base}) or (base == "test" and re.search(r"\bnpm\s+t\b", called))
+                if i not in ran and asked:
+                    ran.add(i)
+                    called += "\n" + command
+                    more = True
         done = set()
         for x in re.finditer(r"[\w./-]+\.(?:sh|py|[cm]?[jt]s)\b", called):
             rel = os.path.normpath(x.group(0))

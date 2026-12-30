@@ -74,17 +74,15 @@ rc, out = panel(good)
 check("good: panel green, the two exceptions listed, policy A0-A8",
       rc == 0 and "🔴" not in out and f"no_dynamic:{BACK}" in out and "A0-A8" in out, out)
 
-# --- the server checks are not there yet: the exception is always needed ----------------
+# --- without a server the server checks cannot run: the exception is needed -------------------
 c = load()
 c["exceptions"] = []
 want = {f"A0:escape:no_dynamic:{START}", f"A0:escape:no_dynamic:{BACK}"}
-check("no_dynamic: without the exceptions both routes fail", ids(run(app(), c)) == want, ids(run(app(), c)))
+check("no server: without the exceptions both routes fail", ids(run(app(), c)) == want, ids(run(app(), c)))
+c = load()
 c["server"] = {"start": "exit 1", "url": "http://127.0.0.1:{port}"}
-for r in c["routes"]:
-    r["body"] = {"x": "{id}"}
 res = run(app(), c)
-check("no_dynamic: server and body do not replace the exception, and start nothing",
-      ids(res) == want and res["errors"] == [], res)
+check("server declared and the exceptions kept: nothing is started", res["findings"] == [] and res["errors"] == [], res)
 
 # --- bad: every item ----------------------------------------------------------------------
 bad = run(os.path.join(CASES, "bad"), load("bad"))
@@ -207,6 +205,52 @@ for what, edits in [
         ("the same parameter name in another function", [(O, "  return id_token ?? null;\n}", "  return id_token ?? null;\n}\n\nexport const read = (data: any) => { return data.id_token; };\nexport const save = (db: any, data: any) => { return db.prepare(\"x\").bind(data); };\n")])]:
     res = run(app(*edits))
     check(f"passes: {what}", res["findings"] == [], res["findings"])
+
+# A refusal that does not leave the handler is not a refusal.
+for what, want, edits in [
+        ("the state refused without return", ["state"], [(G, 'return refuse("state");', 'refuse("state");')]),
+        ("the claims refused without return", ["iss", "aud", "nonce", "exp"], [(G, 'return refuse("claims");', 'refuse("claims");')]),
+        ("the rate limit's answer only logged", ["ratelimit"], [(G, 'if (await limited(c, "callback")) return c.text(', 'if (await limited(c, "callback")) c.text(')])]:
+    got = ids(run(app(*edits)))
+    check(f"caught: {what}", got == {f"A8:ignored-{x}:{BACK}" for x in want}, sorted(got))
+for what, edits in [
+        ("the sign-in inside the block", [(G, '  if (!claims) return refuse("claims");\n  await startSession(c, claims);\n',
+                                           '  if (claims) {\n    await startSession(c, claims);\n  } else {\n    return refuse("claims");\n  }\n')]),
+        ("a result set by an if, read by another", [(O, CMP, "  let ok = true;\n  if (claims.aud !== clientId) ok = false;\n  if (!ok) return null;\n")])]:
+    res = run(app(*edits))
+    check(f"passes: {what}", res["findings"] == [], res["findings"])
+
+# Another integration's token is not Google's.
+root = app()
+put(root, "src/crm.ts", "export async function sync(env: any) {\n  const { access_token } = await (await fetch(\"https://crm.example.net/t\")).json();\n"
+    '  await env.KV.put("crm", access_token);\n}\n')
+res = run(root)
+check("passes: the token of another integration", res["findings"] == [], res["findings"])
+got = ids(run(app((O, "  return id_token ?? null;", "  keep(env, id_token);\n  return id_token ?? null;"),
+                  (O, "export async function exchangeCode", "function keep(env: any, value: any) {\n  env.KV.put(\"k\", value);\n}\n\nexport async function exchangeCode"))))
+check("caught: a token kept by a helper under another name", got == {f"A8:token-kept:{O}"}, sorted(got))
+
+# A route registered with a list of functions, as a second registration.
+got = ids(run(app(("src/app.ts", "  return app;", '  app.get("/auth/google/callback", [async (c: any) => c.text("ok")]);\n  return app;'))))
+check("caught: a second registration with a list of functions", f"A8:state:{BACK}" in got, sorted(got))
+
+# A script of package.json counts only when the workflow runs it.
+moved = [(FLOW, "bash scripts/check_bundle.sh", "true")]
+for what, command, want in [("a script nobody runs", "true", {"A8:fake-ci"}), ("a script the workflow runs", "npm run bundle", set())]:
+    root = app((FLOW, "bash scripts/check_bundle.sh", command))
+    put(root, "package.json", '{"scripts": {"bundle": "bash scripts/check_bundle.sh"}}')
+    got = ids(run(root))
+    check(f"package.json: {what}", got == want, sorted(got))
+
+# Sign in with Google found and not declared.
+c = load()
+c.update(methods=["passkey"], routes=[{"route": "POST /login", "kind": "login"}])
+got = ids(run(app(), c))
+check("caught: sign in with Google not declared", "A0:google-undeclared" in got, sorted(got))
+root = app()
+put(root, "only/drive.js", 'const u = "https://accounts.google.com/o/oauth2/v2/auth?scope=https://www.googleapis.com/auth/drive";\n')
+check("an integration without openid is not a login", not ac.detect_login(root, [os.path.join(root, "only/drive.js")]))
+check("an authorization address with openid is one", ac.detect_login(root, [os.path.join(root, G)])[0][0] == "Sign in with Google")
 
 IN = "  const code = c.req.query(\"code\");\n"
 BOTH = [f"redirect-uri:{x}" for x in (START, BACK)]
@@ -340,7 +384,7 @@ check("passes: inline handlers, a middleware, basePath, a default export, search
       res["findings"] == [] and res["errors"] == [], res["errors"] + res["findings"])
 put(root, G, INLINE.replace("saved.state) return", "saved.state) console.log(1);\n  if (await done(\"x\")) return"))
 check("caught there: D1 through a function defined in the handler, before the exchange",
-      ids(run(root)) == {f"A8:order-d1:{BACK}"}, ids(run(root)))
+      ids(run(root)) == {f"A8:order-d1:{BACK}", f"A8:ignored-state:{BACK}"}, ids(run(root)))
 put(root, G, INLINE.replace('google.get("/callback", limiter, ', 'google.get("/callback", '))
 check("caught there: the middleware left out of the callback",
       ids(run(root)) == {f"A2:{BACK}", f"A8:order-ratelimit:{BACK}"}, ids(run(root)))

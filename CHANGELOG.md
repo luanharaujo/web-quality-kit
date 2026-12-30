@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.41.0
+
+- Login check, rule A8, server checks: the app runs against a local Google (`GOOGLE_OIDC_URL`) and must refuse a replayed callback, a wrong `state`, a missing cookie, wrong `iss`, `aud`, `nonce` or `exp`, and an override that only looks local. The `no_dynamic:<route>` exceptions of the two Google routes are no longer needed when `server` is declared; a repository that keeps them is left as before. See `templates/auth-google.json`.
+- A8 reads more strictly: a refusal must `return` or `throw`; a route registered with a list of functions is read; a token handed on under another name is found; a script of `package.json` counts only when a workflow runs it.
+- `token-kept` looks only at the files of the Google sign-in: another integration's token no longer fails A8.
+- A sign in with Google (authorization address with `openid`) that is not declared now fails A0.
+
 ## 1.40.0
 
 - Login check: new method `google_oidc` (sign in with Google, for a site open to the public) with the route kinds `oauth_start` and `oauth_callback`, the only two that need no Turnstile. Rule A8 reads the source: the request (fixed scopes, PKCE S256, constant `redirect_uri`), the order in the callback (rate limit, state, exchange, claims, D1), the `iss`, `aud`, `exp` and `nonce` claims, no Google token stored or logged, `invocation_logs: false`, and a fake login kept out of production. It follows Hono routes, sub-apps and middleware. Template: `templates/auth-google.json`.

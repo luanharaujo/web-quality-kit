@@ -23,11 +23,13 @@ Static rules (read the source, no server):
       user agent, code or hash, and has no console.* with such data
   A8  "Sign in with Google" (method "google_oidc", only for a site open to the
       public), in the routes of kind "oauth_start" and "oauth_callback": see
-      auth_google.py. Only these two kinds need no Turnstile (A3). The server
-      checks do not cover them yet: both need the `no_dynamic:<route>` exception
+      auth_google.py. Only these two kinds need no Turnstile (A3)
 Dynamic rules (run the server declared in "server" against a local siteverify
 that answers like Cloudflare's public test keys; every route with "body"). The
 app reads TURNSTILE_SECRET and TURNSTILE_VERIFY_URL (default Cloudflare's):
+  A8  the two Google routes against a local Google (GOOGLE_OIDC_URL, see
+      auth_google_server.py): no server declared, or a registered
+      `no_dynamic:<route>` exception, leaves them out
   A3  no token, a refused token, a spent or repeated token, a token for another
       hostname and one for another action are all refused
   A4  known and unknown identifiers get the same status, JSON keys, size band
@@ -77,6 +79,7 @@ from email.policy import HTTP
 from urllib.parse import parse_qs
 
 import auth_google
+import auth_google_server
 from server_run import ci_floor
 
 SRC_EXT = {".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".html", ".htm", ".sql", ".py", ".swift"}
@@ -104,6 +107,7 @@ DETECT = [
     ("passkey", re.compile(r"navigator\.credentials\.(get|create)|@simplewebauthn|generateAuthenticationOptions")),
     ("login code", re.compile(r"\b(codigos_login|login_codes)\b")),
     ("login route", re.compile(r"""['"`]/(?:api/)?(?:login|entrar|signin|cadastro|signup|register)(?:/[\w/:-]*)?['"`]""")),
+    ("Sign in with Google", auth_google.UNDECLARED),
     ("password field", re.compile(r"""<input[^>]+type\s*=\s*['"]?password|\bname\s*=\s*['"](?:password|senha)['"]|\bSecureField\b""", re.I)),
 ]
 # A delegated login: any of these is a login of the repository's own.
@@ -854,6 +858,15 @@ def static(cfg, root, declared):
                 seen.add(path)
                 fnd.add("A0", f"route:{path}", f"{rel}:{text.count(chr(10), 0, m.start()) + 1}",
                         f"route {path} looks like a login or sign-up route and is not declared (routes, or ignore_paths for a page)")
+    if auth_google.METHOD not in cfg["methods"]:
+        for p in srcs:
+            text = code(p)
+            m = auth_google.UNDECLARED.search(text)
+            rel = os.path.relpath(p, root)
+            if m and rel not in (cfg.get("ignore_paths") or []):
+                fnd.add("A0", "google-undeclared", f"{rel}:{text.count(chr(10), 0, m.start()) + 1}",
+                        f"a sign in with Google was found and \"{auth_google.METHOD}\" is not in methods (or ignore_paths for this file)")
+                break
     bindings = wrangler_ratelimits(root)
     check_password(cfg, root, srcs, fnd)
     google = auth_google.METHOD in cfg["methods"] and auth_google.Check(
@@ -947,15 +960,21 @@ class FakeSiteverify:
 
 
 class Server:
-    def __init__(self, cfg, root, secret, verify_url):
+    def __init__(self, cfg, root, secret, verify_url, google_url=""):
         srv = cfg["server"]
         self.port = free_port()
         self.url = srv["url"].replace("{port}", str(self.port))
         self.log = tempfile.TemporaryFile()
         # Only these placeholders: other braces belong to the shell.
         cmd = srv["start"].replace("{port}", str(self.port)).replace("{turnstile_secret}", secret) \
-            .replace("{verify_url}", verify_url)
+            .replace("{verify_url}", verify_url).replace("{google_url}", google_url)
         env = dict(os.environ, TURNSTILE_SECRET=secret, TURNSTILE_VERIFY_URL=verify_url)
+        if google_url:
+            # Never a real secret against the local Google.
+            env.update(GOOGLE_OIDC_URL=google_url, GOOGLE_CLIENT_SECRET=auth_google_server.CLIENT_SECRET)
+            env.setdefault("GOOGLE_CLIENT_ID", auth_google_server.CLIENT_ID)
+            back = next((r["route"].split(" ", 1)[-1] for r in cfg["routes"] if r["kind"] == auth_google.CALLBACK), "")
+            env.setdefault("GOOGLE_REDIRECT_URI", self.url + back)
         self.proc = subprocess.Popen(cmd, shell=True, cwd=root, stdout=self.log, stderr=subprocess.STDOUT,
                                      start_new_session=True, env=env)
         deadline = time.time() + ci_floor(srv.get("timeout", 120), 120)
@@ -1029,7 +1048,8 @@ SEED_TIMEOUT = 300
 def dynamic(cfg, root):
     res, errors = [], []
     routes = [r for r in cfg["routes"] if r.get("body") and r["kind"] not in auth_google.KINDS]
-    if not cfg.get("server") or not routes:
+    google = google_routes(cfg)
+    if not cfg.get("server") or not (routes or google):
         return res, errors
     if cfg.get("seed"):
         try:
@@ -1038,6 +1058,21 @@ def dynamic(cfg, root):
             return res, [f"seed command did not finish in {SEED_TIMEOUT} s"]
         if out.returncode != 0:
             return res, [f"seed command failed: {out.stderr[-200:] or out.stdout[-200:]}"]
+    # A start command with {google_url} needs an address in every run.
+    spare = auth_google_server.FakeGoogle() if auth_google.METHOD in (cfg.get("methods") or []) else None
+    local = spare.url if spare else ""
+    if google:
+        def start_server(url):
+            fake = FakeSiteverify()
+            try:
+                return Server(cfg, root, TURNSTILE_TEST["pass"], fake.url, url)
+            finally:
+                fake.stop()  # the Google routes ask for no Turnstile
+        res, errors = auth_google_server.check(start_server, *google)
+    if not routes:
+        if spare:
+            spare.stop()
+        return res, errors
     host = (cfg.get("turnstile") or {}).get("hostname", "localhost")
     n = [0]
 
@@ -1062,7 +1097,7 @@ def dynamic(cfg, root):
     fake = FakeSiteverify()
     try:
         try:
-            srv = Server(cfg, root, TURNSTILE_TEST["pass"], fake.url)
+            srv = Server(cfg, root, TURNSTILE_TEST["pass"], fake.url, local)
         except RuntimeError as e:
             return res, [str(e)]
         try:
@@ -1131,7 +1166,7 @@ def dynamic(cfg, root):
             srv.stop()
         for key, why in (("fail", "a token the siteverify refuses"), ("spent", "an already spent token")):
             try:
-                srv = Server(cfg, root, TURNSTILE_TEST[key], fake.url)
+                srv = Server(cfg, root, TURNSTILE_TEST[key], fake.url, local)
             except RuntimeError as e:
                 errors.append(str(e))
                 continue
@@ -1145,7 +1180,25 @@ def dynamic(cfg, root):
         errors.append(f"the server stopped answering during the checks ({type(e).__name__}: {e})")
     finally:
         fake.stop()
+        if spare:
+            spare.stop()
     return res, errors
+
+
+def no_dynamic_google(cfg):
+    """The Google routes the server checks leave out: all of them with no server
+    or with any registered exception (the flow needs both, so each needs its own)."""
+    registered = {e.get("hatch") for e in cfg.get("exceptions") or [] if isinstance(e, dict)}
+    routes = [r["route"] for r in cfg.get("routes") or [] if r.get("kind") in auth_google.KINDS]
+    return routes if not cfg.get("server") or any(f"no_dynamic:{x}" in registered for x in routes) else []
+
+
+def google_routes(cfg):
+    """(start, callback) for the server checks of A8, or None."""
+    out = {r["kind"]: r["route"] for r in cfg.get("routes") or [] if r.get("kind") in auth_google.KINDS}
+    if auth_google.METHOD not in (cfg.get("methods") or []) or len(out) != 2 or no_dynamic_google(cfg):
+        return None
+    return out[auth_google.START], out[auth_google.CALLBACK]
 
 
 # --- main -----------------------------------------------------------------------
@@ -1213,8 +1266,10 @@ def check(cfg, root, declared, run_dynamic=True, repo="", workflow_off=False):
     if declared and own and not errors:
         if run_dynamic is False and repo and repo != KIT_REPO:
             esc.append("auth-dynamic:false")
-        # The server checks do not cover the OAuth routes yet: `server` and `body` prove nothing there.
-        esc += [f"no_dynamic:{r['route']}" for r in cfg["routes"] if r["kind"] in auth_google.KINDS or not (cfg.get("server") and r.get("body"))]
+        # The Google routes need no `body`: the check plays the browser.
+        esc += [f"no_dynamic:{r['route']}" for r in cfg["routes"] if r["kind"] not in auth_google.KINDS
+                and not (cfg.get("server") and r.get("body"))]
+        esc += [f"no_dynamic:{x}" for x in no_dynamic_google(cfg)]
     # Every switch needs a registered exception; web_health.py also fails a
     # switch from "absolute" to "baseline" against main.
     for e in esc:

@@ -45,6 +45,7 @@ jobs:
           python3 tests/test_slo.py
           python3 tests/test_auth.py
           python3 tests/test_auth_google.py
+          python3 tests/test_auth_google_server.py
           python3 tests/test_timeouts.py
           python3 tests/test_typed_lint.py
           python3 tests/test_typed_lint_spec.py
