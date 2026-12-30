@@ -32,8 +32,9 @@ class Undeclared:
     scope = re.compile(r"""["'`+\s=]openid\b""")
 
     def finditer(self, text):
-        if "accounts.google.com" in text and self.scope.search(text):
-            yield from self.address.finditer(text)
+        found = list(self.address.finditer(text))
+        if found and self.scope.search(text):
+            yield from found
 
     def search(self, text):
         return next(self.finditer(text), None)
@@ -1924,14 +1925,14 @@ class Check:
                 except (ValueError, AttributeError):
                     continue
                 scripts += [(k, v) for k, v in (found or {}).items() if isinstance(v, str)]
+        names = {name for name, _ in scripts}
         ran, more = set(), True
         while more:
             more = False
             for i, (name, command) in enumerate(scripts):
-                base = re.sub(r"^(?:pre|post)(?=.)", "", name)
-                asked = any(re.search(r"\b(?:npm|pnpm|yarn|bun)\b[^\n;&|]*?(?<![\w:-])" + re.escape(n) + r"(?![\w:-])", called)
-                            for n in {name, base}) or (base == "test" and re.search(r"\bnpm\s+t\b", called))
-                if i not in ran and asked:
+                # `pretest` runs with `test`; `preview` is a name of its own.
+                base = re.sub(r"^(?:pre|post)", "", name)
+                if i not in ran and any(self.asked(n, called) for n in {name, base if base in names else name}):
                     ran.add(i)
                     called += "\n" + command
                     more = True
@@ -1944,6 +1945,18 @@ class Check:
                 text = self._raw(p) if p.endswith((".sh", ".py")) else self.code(p)
                 out.append(re.sub(r"(?m)^\s*#.*$", "", text) if p.endswith((".sh", ".py")) else text)
         return out
+
+    @staticmethod
+    def asked(name, called):
+        """Whether a command of `called` runs the script of package.json."""
+        word = r"(?<![\w:-])" + re.escape(name) + r"(?![\w:-])"
+        flags = r"(?:\s+--?[\w-]+(?:[= ](?!run\b)[\w./@-]+)?)*\s+"
+        # npm needs `run`, but for test and start; the others take the name alone.
+        runners = [r"\b(?:npm|pnpm|yarn|bun)" + flags + r"run(?:-script)?" + flags,
+                   r"\b(?:pnpm|yarn)" + flags, r"\b(?:run-s|run-p|npm-run-all|turbo)\b[^\n;&|]*?"]
+        if any(re.search(r + word, called) for r in runners):
+            return True
+        return name in ("test", "start") and bool(re.search(r"\bnpm\s+(?:%s\b)" % ("test|t" if name == "test" else "start"), called))
 
     @staticmethod
     def _raw(p):

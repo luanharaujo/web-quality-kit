@@ -236,11 +236,17 @@ check("caught: a second registration with a list of functions", f"A8:state:{BACK
 
 # A script of package.json counts only when the workflow runs it.
 moved = [(FLOW, "bash scripts/check_bundle.sh", "true")]
-for what, command, want in [("a script nobody runs", "true", {"A8:fake-ci"}), ("a script the workflow runs", "npm run bundle", set())]:
+for what, command, want in [("a script nobody runs", "true", {"A8:fake-ci"}), ("a script the workflow runs", "npm run bundle", set()),
+                            ("npm with a flag", "npm --prefix . run bundle", set()), ("yarn by name", "yarn bundle", set()),
+                            ("run-s", "run-s lint bundle", set()), ("another npm command with the name", "npm view bundle", {"A8:fake-ci"})]:
     root = app((FLOW, "bash scripts/check_bundle.sh", command))
     put(root, "package.json", '{"scripts": {"bundle": "bash scripts/check_bundle.sh"}}')
     got = ids(run(root))
     check(f"package.json: {what}", got == want, sorted(got))
+
+asked = ac.auth_google.Check.asked
+check("package.json: `npm ci` does not run the script ci, `npm test` runs test", not asked("ci", "npm ci")
+      and asked("test", "npm test") and asked("test", "npm t") and asked("start", "npm start") and not asked("view", "npm view x"))
 
 # Sign in with Google found and not declared.
 c = load()
