@@ -217,11 +217,16 @@ def check(start_server, start_route, callback_route):
         finally:
             srv.stop()
 
+        srv = None
         try:
             srv = start_server(LOOKALIKE)
-        except RuntimeError:
-            add(start_route, "dyn-lookalike", True, "the server does not start with an override that only looks local")
-        else:
+        except RuntimeError as e:
+            # Only an app that says why it stopped: a busy port or a timeout proves nothing.
+            if "GOOGLE_OIDC_URL" in str(e):
+                add(start_route, "dyn-lookalike", True, "the server does not start with an override that only looks local")
+            else:
+                errors.append(f"the server did not start for the override check: {e}")
+        if srv:
             try:
                 a = Flows(srv.url, google, start, callback).begin()
                 taken = a["origin"] == LOOKALIKE
