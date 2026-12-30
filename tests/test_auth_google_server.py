@@ -33,12 +33,15 @@ def failed(cfg):
 
 
 got, res, errors = failed(config())
-check("good: every check runs and passes", not got and not errors and len(res) == 12, (got, errors, res))
+check("good: every check runs and passes", not got and not errors and len(res) == 13, (got, errors, res))
 
 for what, bug, want in [
         ("state not compared", "state", {"dyn-state", "dyn-no-state", "dyn-cookie"}),
         ("a crash in place of a refusal", "crash", {"dyn-state", "dyn-no-state", "dyn-cookie"}),
-        ("a fixed state and nonce", "fixed", {"dyn-fresh"}),
+        ("a fixed state and nonce", "fixed", {"dyn-fresh", "dyn-state"}),
+        ("states kept by the server, not tied to the browser", "server-state", {"dyn-state", "dyn-cookie"}),
+        ("a limit that answers every later callback", "state,iss,aud,nonce,exp,replay,limited",
+         {"dyn-replay", "dyn-state", "dyn-no-state", "dyn-cookie", "dyn-iss", "dyn-aud", "dyn-nonce", "dyn-exp", "dyn-still"}),
         ("a refused exchange still signs in", "replay", {"dyn-replay"}),
         ("iss not checked", "iss", {"dyn-iss"}),
         ("aud not checked", "aud", {"dyn-aud"}),
