@@ -93,7 +93,7 @@ for i in [f"A2:{START}", f"A2:{BACK}", f"A6:{START}", f"A6:console:{BACK}"] + [f
         f"nonce:{START}", f"pkce:{START}", f"redirect-uri:{START}", f"order-ratelimit:{BACK}", f"order-state:{BACK}",
         f"order-d1:{BACK}", f"token-redirect:{BACK}", f"token-timeout:{BACK}", f"client-secret:{BACK}", f"pkce:{BACK}",
         f"redirect-uri:{BACK}", f"iss:{BACK}", f"aud:{BACK}", f"nonce:{BACK}", f"exp:{BACK}", f"cache-control:{BACK}",
-        f"referrer-policy:{BACK}", f"event:{BACK}", "override-wrangler:wrangler.toml", f"override-guard:{BACK}",
+        f"referrer-policy:{BACK}", f"event:{BACK}", "override-wrangler:wrangler.toml", f"override-guard:{BACK}", f"log-private:{BACK}",
         "token-stored:src/index.ts", "token-stored:src/schema.sql", "token-kept:src/index.ts", "browser-token:src/index.ts",
         "invocation-logs:wrangler.toml", "fake-in-production:src/index.ts", "fake-shipped", "fake-marker", "fake-host",
         "fake-ci", "fake-live")]:
@@ -185,8 +185,66 @@ for what, want, edits in [
     if want is None:
         expect = {f"A8:override-guard:{START}", f"A8:override-guard:{BACK}"} if "override" in what else {f"A8:event:{START}", f"A8:event:{BACK}"}
     else:
-        expect = {f"A8:{want}"}
+        expect = {f"A8:{want}"} | ({f"A8:log-private:{BACK}"} if "in the log" in what else set())
     check(f"caught: {what}", got == expect and res["errors"] == [], (sorted(got), res["errors"]))
+
+# Checked, and then nobody looks at the result.
+CMP = "  if (claims.aud !== clientId) return null;\n"
+for what, want, edits in [
+        ("the state compared for nothing", "ignored-state", [(G, "!state || !savedState || !sameText(state, savedState)", "!state || !savedState"), (G, EXCHANGE, "  sameText(state, savedState);\n" + EXCHANGE)]),
+        ("the state's result in a name nobody reads", "ignored-state", [(G, "!state || !savedState || !sameText(state, savedState)", "!state || !savedState"), (G, EXCHANGE, "  const same = state === savedState;\n" + EXCHANGE)]),
+        ("the rate limit's result thrown away", "ignored-ratelimit", [(G, LIMITED, '  await limited(c, "callback");\n')]),
+        ("aud compared for nothing", "ignored-aud", [(O, CMP, "  const other = claims.aud !== clientId;\n")]),
+        ("the claims' result thrown away", None, [(G, CLAIMS, CLAIMS.replace("const claims = ", "")), (G, '  if (!claims) return refuse("claims");\n', ""), (G, "startSession(c, claims)", 'startSession(c, { sub: "1" })')])]:
+    got = ids(run(app(*edits)))
+    want = {f"A8:{want}:{BACK}"} if want else {f"A8:ignored-{x}:{BACK}" for x in ("iss", "aud", "nonce", "exp")}
+    check(f"caught: {what}", got == want, sorted(got))
+for what, edits in [
+        ("a result with a name, read by an if", [(O, CMP, "  const other = claims.aud !== clientId;\n  if (other) return null;\n")]),
+        ("every claim in one named result", [(O, CMP, ""), (O, "  return claims.sub ? claims : null;", "  const ok = claims.aud === clientId && claims.sub;\n  return ok ? claims : null;")]),
+        ("the same name in another function", [(O, "  return id_token ?? null;\n}", "  const data: any = {};\n  const t = data.id_token;\n  return id_token ?? t;\n}\n\nexport function save(db: any) {\n  const data = 1;\n  return db.prepare(\"x\").bind(data);\n}")]),
+        ("the same parameter name in another function", [(O, "  return id_token ?? null;\n}", "  return id_token ?? null;\n}\n\nexport const read = (data: any) => { return data.id_token; };\nexport const save = (db: any, data: any) => { return db.prepare(\"x\").bind(data); };\n")])]:
+    res = run(app(*edits))
+    check(f"passes: {what}", res["findings"] == [], res["findings"])
+
+IN = "  const code = c.req.query(\"code\");\n"
+BOTH = [f"redirect-uri:{x}" for x in (START, BACK)]
+URI = '"GOOGLE_REDIRECT_URI": "https://example.org/auth/google/callback"'
+AUD, EXP = "claims.aud !== clientId", "claims.exp + SKEW_SECONDS < Date.now() / 1000"
+LIVE = '"env": {\n    "production": { "vars": { "GOOGLE_CLIENT_ID": "x"%s } },'
+for what, want, edits in [
+        ("another client accepted in aud", [f"aud:{BACK}"], [(O, AUD, '![clientId, "other.apps.googleusercontent.com"].includes(claims.aud)')]),
+        ("exp compared with zero", [f"exp:{BACK}"], [(O, EXP, "claims.exp <= 0")]),
+        ("a long tolerance through two names", [f"exp:{BACK}"],
+         [(O, "  let claims: Claims;", "  const LONG = 86400;\n  const now = Date.now() / 1000;\n  const oldest = now - LONG;\n  let claims: Claims;"), (O, EXP, "claims.exp < oldest")]),
+        ("two tolerances added up", [f"exp:{BACK}"], [(O, EXP, "claims.exp + 60 < Date.now() / 1000 - 60")]),
+        ("a tolerance from env", [f"exp:{BACK}"], [(O, "SKEW_SECONDS = 60", "SKEW_SECONDS = Number(env.SKEW)")]),
+        ("a tolerance from a package", [f"exp:{BACK}"], [(O, EXP, "claims.exp + skew() < Date.now() / 1000")]),
+        ("a rate limit with a fixed key", [f"ratelimit-key:{x}" for x in (START, BACK)], [(G, '`${route}:${c.req.header("cf-connecting-ip") ?? ""}`', "route")]),
+        ("a rate limit by a header the client writes", [f"ratelimit-key:{x}" for x in (START, BACK)], [(G, "cf-connecting-ip", "x-forwarded-for")]),
+        ("the address in the log", [f"log-private:{BACK}", f"log-address:{G}"], [(G, IN, IN + "  console.log(c.req.url);\n")]),
+        ("the whole query in the log", [f"log-private:{BACK}", f"log-address:{G}"], [(G, IN, IN + "  console.log(c.req.query());\n")]),
+        ("the state in the log", [f"log-private:{BACK}", f"log-address:{G}"], [(G, IN, IN + '  console.error("bad", c.req.query("state"));\n')]),
+        ("the state in the log, by its name", [f"log-private:{BACK}"], [(G, IN, IN + '  console.error("bad", state);\n')]),
+        ("the claims in the log", [f"log-private:{BACK}"], [(G, SESSION, SESSION + "  console.log(claims);\n")]),
+        ("the address logged by a middleware", ["log-address:src/app.ts"], [("src/app.ts", "  return app;", '  app.use("*", async (c, next) => { console.log(c.req.url); await next(); });\n  return app;')]),
+        ("hono/logger", ["log-address:src/app.ts"], [("src/app.ts", 'import { Hono } from "hono";', 'import { Hono } from "hono";\nimport { logger } from "hono/logger";')]),
+        ("traces on", [f"traces:{W}"], [(W, '"observability": {', '"observability": {\n    "traces": { "enabled": true },')]),
+        ("redirect_uri in a variable nobody sets", BOTH, [(W, URI + ",", "")]),
+        ("redirect_uri missing in one production environment", BOTH, [(W, '"env": {', LIVE % "")]),
+        ("redirect_uri with a longer path", BOTH, [(W, URI, URI.replace("org/", "org/x/"))]),
+        ("redirect_uri without a scheme", BOTH, [(W, URI, URI.replace("https://", ""))]),
+        ("redirect_uri with a query", BOTH, [(W, URI, URI[:-1] + '?a=1"')]),
+        ("localhost in production", BOTH, [(W, URI, URI.replace("https://example.org", "http://localhost:8787"))])]:
+    got = ids(run(app(*edits)))
+    check(f"caught: {what}", got == {f"A8:{x}" for x in want}, sorted(got))
+for what, edits in [
+        ("redirect_uri set in every production environment", [(W, '"env": {', LIVE % (", " + URI))]),
+        ("the status of the exchange in the log", [(O, "  if (!answer || answer.status", '  console.log("exchange", answer?.status);\n  if (!answer || answer.status')]),
+        ("the clock in a function", [(O, "/** The token came", "const now = () => Math.floor(Date.now() / 1000);\n\n/** The token came"), (O, EXP, "claims.exp < now() - 60")]),
+        ("the client's address in a function", [(G, "/** The cheap", 'const ip = (c: Ctx) => c.req.header("cf-connecting-ip") ?? "";\n\n/** The cheap'), (G, '${c.req.header("cf-connecting-ip") ?? ""}', "${ip(c)}")])]:
+    res = run(app(*edits))
+    check(f"passes: {what}", res["findings"] == [], res["findings"])
 
 for what, want, edits in [
         ("no rate limit in the start", {f"A2:{START}"}, [(G, '  if (await limited(c, "start")) return c.text("Try again in a minute.", 429, { "Retry-After": "60" });\n', "")]),
@@ -205,7 +263,17 @@ root = app(("src/app.ts", "  return app;", '  app.post("/x", (c) => (c.env.DEV ?
 check("caught: a fake login behind an `if`", ids(run(root)) == {"A8:fake-in-production:src/app.ts"}, ids(run(root)))
 c = load()
 c["fake_login"] = False
-check("fake_login false: nothing asked of the pipeline", ids(run(app(), c)) == set(), ids(run(app(), c)))
+got = ids(run(app(), c))
+check("caught: fake_login false with a fake login in the previews", got == {f"A8:fake-undeclared:{P}"}, got)
+root = app((P, "fake-login-7c1e", "letmein-7c1e"))
+check("caught: fake_login false, a preview entry that makes a session under another name", ids(run(root, c)) == {f"A8:fake-undeclared:{P}"}, ids(run(root, c)))
+root = app((W, '"main": "src/preview.ts",\n', '"main": "src/index.ts",\n'))
+os.remove(os.path.join(root, P))
+check("passes: fake_login false where there is none, nothing asked of the pipeline", ids(run(root, c)) == set(), ids(run(root, c)))
+for what, text in [("its route", 'app.post("/preview/enter", (c) => (c.env.LAB ? letIn(c) : c.notFound()));'),
+                   ("its marker", 'app.get("/y", (c) => c.text("fake-login-7c1e".slice(1)));')]:
+    root = app(("src/app.ts", "  return app;", f"  {text}\n  return app;"))
+    check(f"caught: production holds {what}", ids(run(root)) == {"A8:fake-in-production:src/app.ts"}, ids(run(root)))
 
 # --- other honest ways to write it ------------------------------------------------------------------
 INLINE = '''import { Hono } from "hono";
@@ -217,7 +285,7 @@ import { startSession } from "./session";
 const CLIENT = "example.apps.googleusercontent.com";
 const google = new Hono<{ Bindings: { DB: D1Database } }>().basePath("/google");
 const limiter = createMiddleware<{ Bindings: any }>(async (c, next) => {
-  const rl = await c.env.RATELIMIT.limit({ key: "g" });
+  const rl = await c.env.RATELIMIT.limit({ key: c.req.header("cf-connecting-ip") ?? "" });
   if (!rl.success) return c.text("later", 429);
   await next();
 });

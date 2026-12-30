@@ -20,6 +20,7 @@ import json
 import os
 import re
 from bisect import bisect_right
+from urllib.parse import urlsplit
 
 METHOD = "google_oidc"
 START, CALLBACK = "oauth_start", "oauth_callback"
@@ -814,6 +815,53 @@ class Flat:
                         todo.append(v[:2])
         return "\n".join(out)
 
+    def decides(self, pos):
+        """Whether what is computed at `pos` decides something: it is in a
+        condition, or in a value (returned or named) that is read later."""
+        m = self.mask
+        for _ in range(60):
+            s = self._owner(pos)
+            i, condition = pos, None
+            while i > s.sep and m[i - 1] not in ";{" + SEP:
+                c = m[i - 1]
+                if c == "}" and not re.match(r"\s*(?::[^=;]*)?=(?![=>])", m[i:pos]):
+                    break  # the end of a block, not a destructuring pattern
+                if c in CLOSERS:
+                    i = match_back(m, i - 1)
+                    continue
+                if c in PAIRS:
+                    if c == "(" and re.search(r"\b(?:if|while)\s*$", m[max(0, i - 12):i - 1]):
+                        condition = i - 1
+                        break
+                elif c == "\n" and m[i:pos].strip() and not GOES_ON.search(m[max(0, i - 30):i - 1]) \
+                        and not re.match(r"\s*(?:[.?:&|)]|$)", m[i:pos + 1]):
+                    break
+                i -= 1
+            if condition is not None:
+                a = match(m, condition) + 1
+                b = match(m, a + len(m[a:]) - len(m[a:].lstrip())) if m[a:a + 80].lstrip()[:1] == "{" else expr_end(m, a, s.close)
+                # In a function that was called, leaving it is not enough: what its caller does counts.
+                if s is self.root or m[s.open - 1] != ")" or re.search(r"\bthrow\b", m[a:b]):
+                    return True
+                pos = s.open - 1
+                continue
+            text = m[i:pos]
+            named = re.match(r"\s*(?:(?:const|let|var)\s+)?([\w$]+|\{[^}]*\})\s*(?::[^=;]*)?=(?![=>])", text)
+            if named:
+                end = expr_end(m, pos, s.close)
+                for name in re.findall(r"[\w$]+", named.group(1)):
+                    for x in re.finditer(r"(?<![\w$.])" + re.escape(name) + r"(?![\w$])", m[end:s.close]):
+                        if self._owner(end + x.start()) is s or s.local:
+                            if self.decides(end + x.start()):
+                                return True
+                return False
+            if not re.match(r"\s*return\b", text):
+                return False
+            if s is self.root or s.parent is None:
+                return True
+            pos = s.open - 1  # the value the function returns: what does its caller do with it?
+        return False
+
     def calls(self, name, end=None):
         """[(position, argument ranges)] of the calls to a function name (a pattern)."""
         out = []
@@ -1047,6 +1095,8 @@ BROWSER_TOKEN = re.compile(r"accounts\.google\.com/gsi/client|\bgoogle\s*\.\s*ac
                            r"\.\s*(?:query|get|param)\s*\(\s*[\"'](?:id_token|credential)[\"']")
 OTHER_OVERRIDE = re.compile(r"(?<![\w$])(?:[\w$]+\s*[?!]?\.\s*)*env\s*[?!]?\.\s*((?:GOOGLE|OIDC|OAUTH)_?\w*(?:URL|ENDPOINT|ORIGIN|BASE|HOST|ISSUER))\b")
 OWN_ADDRESS = re.compile(r"REDIRECT|CALLBACK")
+LOG = re.compile(r"\bconsole\s*\.\s*\w+\s*\(|\.\s*(?:info|warn|error|debug|log)\s*\(")
+LOGS_ADDRESS = re.compile(r"\bconsole\s*\.\s*\w+\s*\(")
 LIMIT = re.compile(r"\b(\w+)\s*\.\s*limit\(\s*\{")
 DB_ALIAS = re.compile(r"\b(?:const|let|var)\s+[\w$]+\s*(?::[^=;]*)?=\s*(?:[\w$]+\s*\.\s*)*env\s*\.\s*DB\s*(?=[;\n])")
 FAKE = re.compile(r"(?<![A-Za-z])(?:fake|mock|stub|dummy|dev|test|preview)[-_]?(?:login|sign[-_]?in|auth|session|google|user)", re.I)
@@ -1148,39 +1198,91 @@ def number(text):
     return total
 
 
+def plain(flat, a, b, seen=()):
+    """The code of a range with every name replaced by its value, down to
+    `exp`, the clock and numbers; None when some name cannot be followed."""
+    m, out, i = flat.mask, "", a
+    while i < b:
+        x = re.compile(r"[A-Za-z_$][\w$]*").match(m, i, b)
+        if not x:
+            if m[i] in "\"'`" + OPEN:
+                return None
+            n = re.compile(r"\d[\d_]*").match(m, i, b)
+            out += n.group(0) if n else m[i]
+            i = n.end() if n else i + 1
+            continue
+        name, i = x.group(0), x.end()
+        if out.rstrip().endswith(".") or name in ("Date", "Math", "Number", "new"):
+            out += name
+            continue
+        claim = re.compile(r"(?:\s*[?!]?\.\s*[\w$]+)*?\s*[?!]?\.\s*exp\b!?").match(m, i, b)
+        if name == "exp" or claim:
+            out += "exp"
+            i = claim.end() if claim else i
+            continue
+        if name in ("as", "number"):
+            continue
+        call = re.compile(r"\s*\(").match(m, i, b)
+        if call:
+            q = match(m, call.end() - 1)
+            if m[q + 1:q + 2] != OPEN:
+                return None
+            s = next(s for s in flat.scopes if s.open == q + 1)
+            back = [y.end() for y in re.finditer(r"\breturn\b", m[s.sep:s.close])]
+            value = (s.sep + back[0], expr_end(m, s.sep + back[0], s.close)) if len(back) == 1 else None
+            i = s.close + 1
+        else:
+            v = flat.find(name, i - 1)
+            if v and v[2] == "exp":
+                out += "exp"
+                continue
+            value = v[:2] if v and not v[2] else None
+        inner = plain(flat, *value, seen + (value,)) if value and value not in seen and len(seen) < 12 else None
+        if inner is None:
+            return None
+        out += "(" + inner + ")"
+    return out
+
+
 def expiry_checks(flat):
-    """[(position, tolerance in seconds)] of the comparisons of `exp` with the time."""
+    """[(position, tolerance in seconds or None)] of the comparisons of `exp`
+    with the clock; None when the tolerance cannot be read."""
     out = []
     m = flat.mask
     for x in re.finditer(r"(?<![=<>-])[<>]=?(?![<>])", m[:flat.main]):
         a, b = x.start(), x.end()
-        while a > 0 and m[a - 1] not in ";{}&|?,=:" + SEP + OPEN + CLOSE:
+        while a > 0 and m[a - 1] not in ";{}&|?,=:" + SEP + OPEN:
             if m[a - 1] in CLOSERS:
                 a = match_back(m, a - 1)
             elif m[a - 1] in PAIRS:
                 break
             else:
                 a -= 1
-        while b < flat.main and m[b] not in ";{}&|?,:" + SEP + OPEN + CLOSE:
+        a += len(m[a:b]) - len(re.sub(r"^\s*(?:return|!)?\s*", "", m[a:b]))
+        while b < flat.main and m[b] not in ";{}&|?,:" + SEP:
             if m[b] in PAIRS:
                 b = match(m, b) + 1
             elif m[b] in CLOSERS:
                 break
             else:
                 b += 1
-        text = m[a:b]
-        for y in IDENT.finditer(m[a:b]):
-            v = y.group(1) not in KEYWORDS and y.group(1) not in BUILTINS and flat.find(y.group(1), a + y.start(1))
-            if v:
-                value = m[v[0]:v[1]].strip()
-                if len(value) < 120 and re.fullmatch(r"[\w\s.*+/()-]+", value) and "await" not in value:
-                    text += " ; " + value
-        if not re.search(r"\bexp\b", text):
+        sides = [plain(flat, a, x.start()), plain(flat, x.end(), b)]
+        if None in sides:
+            if re.search(r"\bexp\b", m[a:b] + (sides[0] or "") + (sides[1] or "")):
+                out.append((x.start(), None))
             continue
-        text, ms = re.subn(r"\bexp\b\s*\)?\s*\*\s*1_?000\b", "exp", text)
-        text = re.sub(r"/\s*1_?000\b", "", text)
-        nums = [number(n) for n in re.findall(r"(?<![\w.])\d[\d_]*(?:\s*\*\s*\d[\d_]*)*", text)]
-        out.append((x.start(), max(nums, default=0) / (1000 if ms else 1)))
+        text = " ; ".join(sides)
+        if not re.search(r"\bexp\b", text) or not re.search(r"\bDate\b", text):
+            continue  # `exp <= 0` says nothing about the time
+        while True:  # "(60) * (60)" is a product
+            text, n = re.subn(r"\(\s*(\d[\d_]*(?:\s*\*\s*\d[\d_]*)*|exp)\s*\)", r"\1", text)
+            if not n:
+                break
+        text, ms = re.subn(r"\bexp\s*\*\s*1_?000\b(?!\s*\*)", "exp", text)
+        text = re.sub(r"/\s*1_?000\b(?!\s*\*)", "", text)
+        # Every number left counts, added up: more than one tolerance is a longer one.
+        total = sum(number(n) for n in re.findall(r"(?<![\w.])\d[\d_]*(?:\s*\*\s*\d[\d_]*)*", text))
+        out.append((x.start(), total / (1000 if ms else 1)))
     return out
 
 
@@ -1238,11 +1340,39 @@ class Check:
                 for flat in self.flat(r):
                     if flat.size >= MAX_FLAT:
                         self.add(f"size:{r['route']}", flat.where(0), "the handler with everything it calls is too long to be read: split the login from the rest")
+                    self.limiter(r["route"], flat)
+                    self.said(r["route"], flat)
                     (self.start if r["kind"] == START else self.callback)(r["route"], flat)
         self.override()
         self.tokens()
         self.logs()
         self.fake()
+
+    def limiter(self, name, flat):
+        """One key per client: a fixed key is a ceiling for everyone."""
+        for x in LIMIT.finditer(flat.mask[:flat.main]):
+            v = flat.key(flat.mask.index("{", x.start()), "key")
+            text = flat.reach(*v).lower() if v else ""
+            if "cf-connecting-ip" not in text or "x-forwarded-for" in text:
+                self.add(f"ratelimit-key:{name}", flat.where(x.start()),
+                         "the key of the rate limit must hold the client's address (the cf-connecting-ip header): with a fixed key one person locks everyone out")
+                return
+
+    def said(self, name, flat):
+        """What the route logs is fixed words: nothing of the request, the claims or the answer."""
+        for x in LOG.finditer(flat.mask[:flat.main]):
+            q = match(flat.mask, x.end() - 1)
+            harmless = re.compile(r"(?<![\w$.])[\w$]+\s*[?!]?\.\s*(?:status|ok)\b(?!\s*\()")
+            pieces, at = [], x.end()
+            for h in harmless.finditer(flat.mask, x.end(), q):
+                pieces.append((at, h.start()))
+                at = h.end()
+            leaves = {y for a, b in pieces + [(at, q)] for y in flat.trace(a, b)}
+            lost = sorted(str(v) for k, v in leaves if k in ("?", "env"))
+            if lost:
+                self.add(f"log-private:{name}", flat.where(x.start()),
+                         f"the route logs something that is not a fixed word (it comes from `{lost[0]}`): the address, the code, the state and the claims never go to a log")
+                return
 
     # 1. the request
     def start(self, name, flat):
@@ -1294,19 +1424,54 @@ class Check:
                          "redirect_uri must be a constant (fixed text or a wrangler variable), never built from the request; "
                          "not a constant here: " + (", ".join(f"`{x}`" for x in lost[:3]) or "the value"))
                 return
-            texts = [x for k, x in leaves if k == "str"]
+            texts = [str(x) for k, x in leaves if k != "env"]
             names = [x for k, x in leaves if k == "env"]
-            if not texts and len(names) == 1:
-                texts = [str(val) for c in self.conf.values() for key, val in (c or {}).items()
-                         if key.split(".")[-1] == names[0] and "vars" in key.split(".")]
-                bad = [x for x in texts if not any(x.endswith(p) for p in self.callbacks)]
-            else:
-                bad = [] if any(x.endswith(p) for x in texts for p in self.callbacks) else ["?"]
-            plain = [x for x in texts if x.startswith("http://") and not re.match(r"http://(?:127\.0\.0\.1|localhost)(?::|/|$)", x)]
-            if bad or plain:
+            # The texts alone, or with the variables of each environment.
+            places = [(p, c, live) for p, c, live in self.environments(flat.root.file)] if names else [("", {}, True)]
+            wrong = "" if any(live for _, _, live in places) else "no production environment in the wrangler config sets " + names[0]
+            for place, values, live in places:
+                lost = [n for n in names if n not in values]
+                if lost:
+                    # A preview may get it from the command line; production may not.
+                    wrong = wrong or (f"{lost[0]} is not in the vars of {place}" if live else "")
+                elif not self.own_address(texts + [str(values[n]) for n in names], live):
+                    wrong = wrong or (f"the value in {place} is not it" if place else "the text is not it")
+            if wrong:
                 self.add(f"redirect-uri:{name}", where,
-                         "redirect_uri must be the exact https address of the declared oauth_callback route")
+                         f"redirect_uri must be the exact https address of the declared oauth_callback route ({wrong})")
                 return
+
+    def own_address(self, parts, live):
+        """An address in one text, or an origin and a path."""
+        base = [p for p in parts if re.match(r"https?://", p)]
+        path = [p for p in parts if p.startswith("/")]
+        if len(base) != 1 or len(path) > 1 or len(parts) != len(base) + len(path):
+            return False
+        try:
+            u = urlsplit(base[0])
+        except ValueError:
+            return False
+        if path and u.path not in ("", "/"):
+            return False
+        local = not live and u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost")
+        return bool(u.hostname) and "@" not in u.netloc and not u.query and not u.fragment and (u.scheme == "https" or local) \
+            and (path[0] if path else u.path) in self.callbacks
+
+    def environments(self, file):
+        """[(name, vars, is production)] of the wrangler configs whose entry brings in a file (all, if none does)."""
+        out = []
+        for f, c in self.conf.items():
+            c = c or {}
+            entry = c.get("main")
+            entry = os.path.normpath(os.path.join(os.path.dirname(f), entry)) if isinstance(entry, str) else None
+            envs = {""} | {k.split(".")[1] for k in c if k.startswith("env.") and k.count(".") > 1}
+            for e in sorted(envs):
+                at = f"env.{e}.vars." if e else "vars."
+                values = {k[len(at):]: v for k, v in c.items() if k.startswith(at)}
+                out.append((f"{f} (env.{e})" if e else f, values, not NOT_PRODUCTION.search(e or os.path.basename(f)),
+                            bool(entry) and file in self.bundle([entry])[0]))
+        mine = [x for x in out if x[3]]
+        return [x[:3] for x in mine or out]
 
     # 3 and 4. the callback, in order, and the claims
     def callback(self, name, flat):
@@ -1318,12 +1483,14 @@ class Check:
             self.add(f"{what}:{name}", at if pos is None else flat.where(pos), msg)
 
         limiter = next((x.start() for x in LIMIT.finditer(flat.mask[:end])), None)
+        if limiter is not None and not flat.decides(limiter):
+            say("ignored-ratelimit", "the answer of the rate limit is not used in any condition", limiter)
         # The exchange: the fetch that goes to Google's token endpoint, or that sends the code.
         exchange = None
         for pos, args in flat.calls(r"fetch", end):
             if args:
                 leaves = flat.trace(*args[0])
-                google = any(k == "str" and "oauth2.googleapis.com" in v for k, v in leaves)
+                google = any(k == "str" and v in (TOKEN_ORIGIN, TOKEN_URL) for k, v in leaves)
                 body = flat.reach(args[0][0], args[-1][1])
                 if google or "authorization_code" in body:
                     exchange = (pos, args, leaves, body)
@@ -1335,6 +1502,8 @@ class Check:
             say("state", "the callback never compares the `state` it received with the one in the cookie")
         else:
             pos = states[0][0]
+            if not any(flat.decides(c[0]) for c in states):
+                say("ignored-state", "the state is compared, but nothing is decided by the result", pos)
             if limiter is None or limiter > pos:
                 say("order-ratelimit", "the rate limit must come first in the callback, before the state is compared", pos)
             if exchange and pos > exchange[0]:
@@ -1416,25 +1585,28 @@ class Check:
         aud = value({"aud", "audience"}, "audience")
         if not aud:
             say("aud", "the `aud` claim is never checked")
-        elif not all(v & client for _, v in aud):
-            say("aud", "`aud` must be compared with the same client_id the exchange sends", aud[0][0])
+        elif not all(v and v <= client for _, v in aud):
+            say("aud", "`aud` must be compared only with the client_id the exchange sends", aud[0][0])
         nonces = [c for c in comparisons(flat, {"nonce"}) if not LITERAL.match(c[1])]
         if not nonces:
             say("nonce", "the `nonce` claim is never compared with the one in the cookie")
         exp = expiry_checks(flat)
-        skew = [s for _, s in exp]
+        skew = [9999 if s is None else s for _, s in exp]
         if "exp" in library:
             exp.append((library["exp"][0], 0))
             if "clockTolerance" in library:
                 v = flat.trace(*library["clockTolerance"][1])
-                skew += [n if k == "num" else int((re.match(r"\s*(\d+)\s*s", str(n)) or [0, 9999])[1]) for k, n in v]
+                skew += [n if k == "num" else int((re.fullmatch(r"\s*(\d+)\s*s(?:ec\w*)?", str(n)) or [0, 9999])[1]) for k, n in v] or [9999]
         if not exp:
             say("exp", "the `exp` claim is never compared with the time")
         elif max(skew, default=0) > MAX_SKEW:
-            say("exp", f"the tolerance of `exp` is above {MAX_SKEW} s", exp[0][0])
+            say("exp", f"the tolerance of `exp` is above {MAX_SKEW} s, or cannot be read in the source", exp[0][0])
+        thrown = {p for p, _ in library.values()}  # jwtVerify throws by itself
         for what, places in (("iss", iss), ("aud", aud), ("nonce", nonces), ("exp", exp)):
             if places:
                 found.append(places[0][0])
+                if not any(p[0] in thrown or flat.decides(p[0]) for p in places):
+                    say(f"ignored-{what}", f"`{what}` is checked, but nothing is decided by the result", places[0][0])
                 if places[0][0] < after:
                     say(f"order-{what}", f"`{what}` is checked before the code is exchanged: it is not the claim of the token Google answered with", places[0][0])
         return found
@@ -1477,18 +1649,34 @@ class Check:
         for f in self.src.files:
             m, text = self.src.mask(f), self.src.text(f)
             # Other names for a token, and the names of the whole answer.
-            holders = {x for x in re.findall(r"([\w$]+)\s*[?!]?\.\s*" + TOKENS + r"\b", m, re.I)}
-            alias = {x for x in re.findall(r"\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=;]*)?=\s*[\w$.?!]+\.\s*" + TOKENS + r"\s*[;\n]", m, re.I)}
-            alias |= {x for x in re.findall(r"\b" + TOKENS + r"\s*:\s*([\w$]+)\s*(?=[,}][^;]*\}?\s*=)", m, re.I)}
+            holders = {(x.group(1), self.owner(f, x.group(1), x.start()))
+                       for x in re.finditer(r"(?<![\w$.])([\w$]+)\s*[?!]?\.\s*" + TOKENS + r"\b", m, re.I)}
+            alias = {(x.group(1), self.owner(f, x.group(1), x.end())) for x in re.finditer(r"\b(?:const|let|var)\s+([\w$]+)\s*(?::[^=;]*)?=\s*[\w$.?!]+\.\s*" + TOKENS + r"\s*[;\n]", m, re.I)}
+            alias |= {(x.group(1), self.owner(f, x.group(1), x.end())) for x in re.finditer(r"\b" + TOKENS + r"\s*:\s*([\w$]+)\s*(?=[,}][^;]*\}?\s*=)", m, re.I)}
             for x in SINK.finditer(m):
                 q = match(m, x.end() - 1)
                 args = m[x.end():q]
-                bad = TOKEN.search(args) or any(re.search(r"(?<![\w$.])" + re.escape(h) + r"(?![\w$])(?!\s*[?!]?\.)", args) for h in holders) \
-                    or any(re.search(r"(?<![\w$.])" + re.escape(h) + r"(?![\w$])", args) for h in alias)
+                bad = TOKEN.search(args) or any(re.search(r"(?<![\w$.])" + re.escape(h) + r"(?![\w$])(?!\s*[?!]?\.)", args) and o == self.owner(f, h, x.start()) for h, o in holders) \
+                    or any(re.search(r"(?<![\w$.])" + re.escape(h) + r"(?![\w$])", args) and o == self.owner(f, h, x.start()) for h, o in alias)
                 if bad:
                     self.add(f"token-kept:{f}", f"{f}:{self.line(f, x.start())}",
                              "a Google token (or the whole answer of the token endpoint) goes to a store, a cookie or a log: use the claims and drop it")
                     break
+
+    def owner(self, f, name, pos):
+        """Which variable a name is at a position: the same name in another function is another one."""
+        d = self.src.lookup(f, name, pos)
+        if d:
+            return d.file, d.start
+        m = self.src.mask(f)  # a parameter: the outermost block around the position
+        i, top = pos, None
+        while i > 0:
+            i -= 1
+            if m[i] in CLOSERS:
+                i = match_back(m, i)
+            elif m[i] == "{":
+                top = i
+        return f, top
 
     # 8. the event and the platform's own request log
     def logs(self):
@@ -1498,7 +1686,15 @@ class Check:
                     if "login_attempt" in flat.text and not re.search(r"[\"'`]" + METHOD + r"[\"'`]", flat.text):
                         self.add(f"event:{r['route']}", flat.where(flat.text.index("login_attempt")),
                                  f"the login_attempt event must carry auth_method: \"{METHOD}\"")
+        for f in self.src.files:
+            m = self.src.mask(f)
+            x = next((x for x in LOGS_ADDRESS.finditer(m) if re.search(r"\.\s*(?:url|href|search)\b|\.\s*query\s*\(", m[x.end():match(m, x.end() - 1)])), None)
+            if x or any(spec == "hono/logger" for spec, _ in self.src.imports(f)[1]):
+                self.add(f"log-address:{f}", f"{f}:{self.line(f, x.start()) if x else 1}",
+                         "the address of requests goes to the log (hono/logger does it too): the callback's holds the code and the state")
         for f, c in self.conf.items():
+            if any(k.endswith("observability.traces.enabled") and v is True for k, v in (c or {}).items()):
+                self.add(f"traces:{f}", f, "observability.traces records the full address of each request, with the code and the state of the callback: leave it off")
             if c is None:
                 self.add(f"wrangler:{f}", f, "the wrangler config could not be read")
                 continue
@@ -1513,14 +1709,14 @@ class Check:
             self.add("invocation-logs", "wrangler", "no wrangler config found: observability.logs.invocation_logs must be false")
 
     # 9. the fake login of previews and tests
-    def entries(self):
-        """The entry files of production, one per config and environment."""
+    def entries(self, live=True):
+        """The entry files of production (or of the rest), one per config and environment."""
         out = []
         for f, c in self.conf.items():
             base = os.path.dirname(f)
             for k, v in (c or {}).items():
                 e = re.fullmatch(r"(?:env\.([\w-]+)\.)?main", k)
-                if e and isinstance(v, str) and not NOT_PRODUCTION.search(e.group(1) or os.path.basename(f)):
+                if e and isinstance(v, str) and live != bool(NOT_PRODUCTION.search(e.group(1) or os.path.basename(f))):
                     out.append(os.path.normpath(os.path.join(base, v)))
         return sorted(set(out))
 
@@ -1550,7 +1746,17 @@ class Check:
             if x and not (fake and f == os.path.normpath(fake["file"])):
                 self.add(f"fake-in-production:{f}", f"{f}:{self.line(f, x.start())}",
                          f"`{x.group(0)}` in a file that production ships: a fake login lives in an entry file of its own, never behind an `if` or a variable")
+            elif fake and (fake["marker"] in self.src.text(f) or re.search(r"[\"'`]" + re.escape(fake["route"]) + r"[\"'`]", self.src.text(f))
+                           or any(g == f for g, _, _ in self.routes.find(fake["route"]))):
+                self.add(f"fake-in-production:{f}", f, "a file that production ships holds the marker or the route of the fake login")
         if fake is False:
+            # Nothing declared: nothing that looks like one, by name anywhere or by what only previews run.
+            only = [f for f in self.bundle(self.entries(live=False))[0] if f not in shipped]
+            for f in sorted(set(self.src.files) | set(only)):
+                x = f not in shipped and (FAKE.search(self.src.text(f)) or (f in only and re.search(r"cookie|session", self.src.text(f), re.I)))
+                if x:
+                    self.add(f"fake-undeclared:{f}", f"{f}:{self.line(f, x.start())}",
+                             f"fake_login is false, but `{x.group(0)}` here looks like a sign-in for previews or tests: declare it")
             return
         path = os.path.normpath(fake["file"])
         if not os.path.isfile(os.path.join(self.root, path)):

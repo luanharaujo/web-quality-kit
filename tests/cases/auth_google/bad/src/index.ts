@@ -35,7 +35,7 @@ app.get("/auth/google/callback", async (c) => {
   if (c.req.query("state") !== getCookie(c, "state")) return c.text("state", 400);
   const tokens: any = await answer.json();
   const claims = JSON.parse(atob((claimsFromBrowser ?? tokens.id_token).split(".")[1]));
-  if (!claims.iss.endsWith("google.com")) return c.text("iss", 400);
+  if (claims.iss !== "https://login.example.net") return c.text("iss", 400);
   if (claims.aud !== c.req.query("client")) return c.text("aud", 400);
   if (claims.exp + 86400 < Date.now() / 1000) return c.text("exp", 400);
   await c.env.DB.prepare("INSERT INTO people (email, refresh_token) VALUES (?, ?)").bind(claims.email, tokens.refresh_token).run();
