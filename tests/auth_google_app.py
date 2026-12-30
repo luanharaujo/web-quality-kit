@@ -14,6 +14,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 BUG = set(os.environ.get("BUG", "").split(","))
 CLIENT, SECRET = os.environ["GOOGLE_CLIENT_ID"], os.environ["GOOGLE_CLIENT_SECRET"]
 BACK = os.environ["GOOGLE_REDIRECT_URI"]
+CALLBACKS, ISSUED = [], set()
 
 
 def b64(raw):
@@ -42,6 +43,7 @@ class H(BaseHTTPRequestHandler):
             state, nonce, verifier = (secrets.token_hex(16) for _ in range(3))
             if "fixed" in BUG:
                 state = nonce = "fixed"
+            ISSUED.add(state)
             query = {"client_id": CLIENT, "redirect_uri": BACK, "state": state, "nonce": nonce,
                      "code_challenge": b64(hashlib.sha256(verifier.encode()).digest())}
             return self.reply(302, [("location", google("/o/oauth2/v2/auth") + "?" + urlencode(query)),
@@ -55,7 +57,13 @@ class H(BaseHTTPRequestHandler):
         drop = ("set-cookie", "__Host-oauth=; Path=/; Max-Age=0")
         saved = jar.get("__Host-oauth", "..").split(".")
         state, nonce, verifier = saved
-        if "state" not in BUG and (not state or q.get("state") != state):
+        CALLBACKS.append(1)
+        if "limited" in BUG and len(CALLBACKS) > 1:
+            return self.reply(429, [drop])
+        if "server-state" in BUG:  # any state the server issued, whoever asks
+            if q.get("state") not in ISSUED:
+                return self.reply(400, [drop])
+        elif "state" not in BUG and (not state or q.get("state") != state):
             return self.reply(500 if "crash" in BUG else 400, [drop])
         form = {"grant_type": "authorization_code", "code": q.get("code", ""), "code_verifier": verifier,
                 "client_id": CLIENT, "client_secret": SECRET, "redirect_uri": BACK}

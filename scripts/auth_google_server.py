@@ -7,7 +7,9 @@ endpoint; the check plays the browser: it starts a sign-in, reads the redirect
 to "Google" and calls the callback the way Google or an attacker would.
 
 A sign-in succeeded when the answer sets one of the cookies that the good
-sign-in set. Every other answer below 500 is a refusal.
+sign-in set. Every other answer below 500 is a refusal, but a 429: a rate limit
+says nothing about the check. A wrong claim counts only once the exchange was
+accepted, and a good sign-in still has to work at the end.
 """
 import base64
 import hashlib
@@ -194,17 +196,22 @@ def check(start_server, start_route, callback_route):
                 return res, errors
             add(callback_route, "dyn-good", True, "a good sign-in ends with a session cookie")
 
-            def refused(sub, why, r, exchanged=True):
+            def refused(sub, why, r, exchanged=None):
+                """`exchanged`: False, the code must not reach Google; True, the
+                token must have been handed out before the refusal."""
                 signed = bool(session & set(r["sets"]))
                 problem = (f"signed in (status {r['status']})" if signed else
                            f"status {r['status']}: a crash is not a refusal" if r["status"] >= 500 else
-                           "the code was exchanged before the refusal" if r["exchanges"] and not exchanged else "")
+                           "status 429: the rate limit answered, so the check was never tried" if r["status"] == 429 else
+                           "the code was exchanged before the refusal" if exchanged is False and r["exchanges"] else
+                           "the code was never exchanged, so this claim was never read" if exchanged and "" not in r["exchanges"] else "")
                 add(callback_route, sub, not problem, f"{why}: refused (status {r['status']})" if not problem
                     else f"{why}: {problem}")
 
             refused("dyn-replay", "the same callback used twice", flows.call(one, good["path"], good["code"]))
-            refused("dyn-state", "another state than the cookie's",
-                    flows.answer(flows.begin(), state=two["query"]["state"] + "x"), exchanged=False)
+            mine, theirs = flows.begin(), flows.begin()
+            refused("dyn-state", "the code and state of one attempt with the cookie of another",
+                    flows.answer(dict(theirs, cookies=mine["cookies"], ip=mine["ip"])), exchanged=False)
             refused("dyn-no-state", "an empty state", flows.answer(flows.begin(), state=""), exchanged=False)
             refused("dyn-cookie", "a callback without the cookie of the attempt",
                     flows.answer(flows.begin(), cookies=False), exchanged=False)
@@ -213,7 +220,11 @@ def check(start_server, start_route, callback_route):
                     ("dyn-aud", "a token for another client", {"aud": "other.apps.googleusercontent.com"}),
                     ("dyn-nonce", "a token with another nonce", {"nonce": "another"}),
                     ("dyn-exp", "a token expired an hour ago", {"exp": int(time.time()) - 3600})):
-                refused(sub, why, flows.answer(flows.begin(), **claims))
+                refused(sub, why, flows.answer(flows.begin(), **claims), exchanged=True)
+            last = flows.answer(flows.begin())
+            works = bool(session & set(last["sets"])) and last["status"] < 400
+            add(callback_route, "dyn-still", works, "a good sign-in still works after the refused ones" if works else
+                f"after the refused attempts a good sign-in got status {last['status']} and no session: the refusals prove nothing")
         finally:
             srv.stop()
 
