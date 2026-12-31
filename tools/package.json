@@ -21,11 +21,11 @@
   },
   "overrides": {
     "linkinator": {
-      "glob": "14.0.8"
+      "glob": "15.0.14"
     },
     "typed-rest-client": {
       "qs": "6.16.2"
     },
-    "minimatch": "11.0.25"
+    "minimatch": "11.0.26"
   }
 }
