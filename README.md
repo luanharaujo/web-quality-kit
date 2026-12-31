@@ -411,7 +411,7 @@ Proof: `tests/test_security.sh` builds a bait repository and checks that a plant
 
 Keeps the description of every pull request in the standard, without depending on anyone's memory:
 
-- **Body lint** (`scripts/pr_lint.py`, a copy of the central source, pinned by hash in the test): the three sections, a `<details>` technical block, and the language of the repository's visibility (Portuguese for a private repository, English for a public one). It reads only the event; nothing from the body is executed. Dependabot and the canary App are exempt.
+- **Body lint** (`scripts/pr_lint.py`, a copy of the central source, pinned by hash in the test): the three sections, a `<details>` technical block, and the language of the repository's visibility (Portuguese for a private repository, English for a public one). It reads only the event; nothing from the body is executed. Dependabot and the canary App are exempt. With `cost-line: "true"` (off by default) the body also needs a line with the measured cost and how it was measured, e.g. `Cost: 3 ms of CPU (staging metrics)` (the Portuguese word in a private repository), or `Cost: 0 (docs only)`. The lint checks the form; whether the number is true is for the reviewer.
 - **Sticky comment** `<!-- PR-VERIFICACOES -->`, one per pull request, created or edited on every push: *Checks* (what each check means, how strict it is, the real result), *Health* (the panel, with dots, bars and arrows against main) and *What each metric means* (a glossary, so a reader who did not design the system can trust the numbers). Texts are in `scripts/pr_texts.json` (pt and en); only text and emoji, for GitHub Mobile.
 
 Two pieces, both with the event `pull_request` (never `pull_request_target`):

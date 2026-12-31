@@ -11,3 +11,5 @@ Risco baixo, só cor. Para desfazer, reverter o PR.
 <summary>Detalhes técnicos</summary>
 login.css
 </details>
+
+Custo: 3 ms de CPU, 12 linhas gravadas (métricas do ensaio)
