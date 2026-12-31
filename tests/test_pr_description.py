@@ -18,7 +18,7 @@ S = os.path.join(ROOT, "scripts")
 sys.path.insert(0, S)
 import pr_description as pd  # noqa: E402
 
-LINT_SHA256 = "809103ec6e5f08c4f504a1e0eb1100c3c9f79035f966d2b4fcf3f5d54d5f0d8f"  # pr_lint.py is copied from the central source: a new copy updates this
+LINT_SHA256 = "f6772b08ab031112ea2acbb19801677e0fec7aa85eb512937fbd67d73d5264cf"  # pr_lint.py is copied from the central source: a new copy updates this
 CENTRAL = os.environ.get("PR_LINT_CENTRAL", "")  # path of the central pr_lint.py (set by the owner locally)
 WEB = os.path.exists(os.path.join(S, "web_health.py"))
 fails = []
@@ -42,15 +42,21 @@ check("lint copy matches the pinned hash", hashlib.sha256(mine).hexdigest() == L
 if CENTRAL:
     check("lint copy equals the central source", mine == open(CENTRAL, "rb").read())
 
-PT_BODY = open(os.path.join(ROOT, "tests", "cases", "pr_body_pt.md")).read()
+PT_COST_BODY = open(os.path.join(ROOT, "tests", "cases", "pr_body_pt.md")).read()  # its last line is the cost line
+PT_BODY = PT_COST_BODY.rstrip().rsplit("\n", 1)[0] + "\n"
 EN_BODY = "## What this PR does\nChanges the sign-in button from blue to green on the login screen.\n\n## Why\nThe blue one was easy to mistake for the link next to it, so this is clearer.\n\n## Risk and how to undo\nLow risk, color only. To undo, revert the PR.\n\n<details>\n<summary>Technical details</summary>\nlogin.css\n</details>\n"
 
 
-def lint(body, private, user="someone"):
+def lint_event(body, private, user="someone"):
     ev = {"pull_request": {"body": body, "user": {"login": user}}, "repository": {"private": private}}
     p = mkfile(suffix=".json")
     json.dump(ev, open(p, "w"))
-    return subprocess.run([sys.executable, os.path.join(S, "pr_lint.py"), "--event", p], capture_output=True, text=True).returncode
+    return p
+
+
+def lint(body, private, user="someone", *extra):
+    return subprocess.run([sys.executable, os.path.join(S, "pr_lint.py"), "--event", lint_event(body, private, user), *extra],
+                          capture_output=True, text=True).returncode
 
 
 check("lint: good pt body in a private repo passes", lint(PT_BODY, True) == 0)
@@ -59,6 +65,19 @@ check("lint: pt body in a public repo fails", lint(PT_BODY, False) == 1)
 check("lint: empty body fails", lint("", True) == 1)
 check("lint: Dependabot body is exempt", lint("", True, "dependabot[bot]") == 0)
 check("lint: canary App body is exempt", lint("", True, "luanharaujo-canary[bot]") == 0)
+
+# The cost line (opt-in): a measured number, then how it was measured.
+COST_EN = "\nCost: 3 ms of CPU (staging metrics)\n"
+cost = lambda body, private, user="someone": lint(body, private, user, "--require-cost")
+check("cost: off, a body without the line passes", lint(PT_BODY, True) == 0 and lint(EN_BODY, False) == 0)
+check("cost: on, a body without the line fails", cost(PT_BODY, True) == 1 and cost(EN_BODY, False) == 1)
+check("cost: on, a measured line passes", cost(PT_COST_BODY, True) == 0 and cost(EN_BODY + COST_EN, False) == 0)
+check("cost: zero with a reason passes", cost(EN_BODY + "\nCost: 0 (docs only)\n", False) == 0)
+for what, line in (("no number", "Cost: low (staging metrics)"), ("no source", "Cost: 3 ms of CPU"),
+                   ("inside a comment", "<!-- Cost: 3 ms of CPU (staging metrics) -->"),
+                   ("raw placeholder", "Cost: <3 ms of CPU (how it was measured)>")):
+    check("cost: " + what + " fails", cost(EN_BODY + "\n" + line + "\n", False) == 1)
+check("cost: Dependabot stays exempt", cost("", True, "dependabot[bot]") == 0)
 
 # --- the texts: every metric of the real panel has an explanation -------------
 texts = json.load(open(os.path.join(S, "pr_texts.json")))
@@ -208,8 +227,14 @@ steps = {b.split("\n")[0]: b for b in act.split("\n    - name: ")[1:]}
 check("action: lint mode never writes the comment", all("if: inputs.mode != 'lint'" in steps[n] for n in ("Health panel of this run", "Checks and health comment")))
 check("action: comment mode never runs the lint", "if: inputs.mode != 'comment'" in steps["Description standard (lint)"])
 guard = steps["Mode"].split("run: |\n")[1].split("\n\n")[0]
-run_mode = lambda m: subprocess.run(["bash", "-c", guard], env=dict(os.environ, MODE=m), capture_output=True).returncode
+run_mode = lambda m, c="false": subprocess.run(["bash", "-c", guard], env=dict(os.environ, MODE=m, COST=c), capture_output=True).returncode
 check("action: an unknown mode fails", [run_mode(m) for m in ("all", "lint", "comment", "lnt", "")] == [0, 0, 0, 1, 1])
+check("action: a cost-line that is not true or false fails", [run_mode("lint", c) for c in ("true", "false", "True", "yes", "")] == [0, 0, 1, 1, 1])
+check("action: cost-line is off by default", 'default: "false"' in act.split("  cost-line:")[1].split("\nruns:")[0])
+lint_step = steps["Description standard (lint)"].split("run: |\n")[1]
+run_lint = lambda body, c: subprocess.run(["bash", "-eo", "pipefail", "-c", lint_step], capture_output=True, env=dict(
+    os.environ, KIT=ROOT, COST=c, GITHUB_EVENT_PATH=lint_event(body, False))).returncode
+check("action: cost-line reaches the lint", [run_lint(EN_BODY, "false"), run_lint(EN_BODY, "true"), run_lint(EN_BODY + COST_EN, "true")] == [0, 1, 0])
 check("action: every external action is pinned by SHA", all(len(l.split("@")[1].split()[0]) == 40 for l in act.splitlines() if "uses: actions/" in l))
 
 print("%d failed" % len(fails) if fails else "all ok")

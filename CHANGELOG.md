@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.42.0
+
+- `pr-description`: new input `cost-line` ("false" by default). With "true", the description must have a line with the measured cost and how it was measured: `Cost: 3 ms of CPU (staging metrics)`, or `Cost: 0 (docs only)`. Nothing changes for a repository that does not set it. Proof: `tests/test_pr_description.py`.
+
 ## 1.41.0
 
 - Login check, rule A8, server checks: the app runs against a local Google (`GOOGLE_OIDC_URL`) and must refuse a replayed callback, a wrong `state`, a missing cookie, wrong `iss`, `aud`, `nonce` or `exp`, and an override that only looks local. The `no_dynamic:<route>` exceptions of the two Google routes are no longer needed when `server` is declared; a repository that keeps them is left as before. See `templates/auth-google.json`.

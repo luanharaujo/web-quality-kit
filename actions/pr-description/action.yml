@@ -23,6 +23,13 @@ inputs:
   panel-artifact:
     description: Artifact (same run) that holds the health panel saved by the CI action.
     default: pr-panel
+  cost-line:
+    description: >
+      "true" = the body must also have a line with the measured cost of the change and how it
+      was measured: "Cost: 3 ms of CPU (staging metrics)"; no cost: "Cost: 0 (docs only)". In a
+      private repository the word is the Portuguese one. The lint sees the form, not if the
+      number is true.
+    default: "false"
 
 runs:
   using: composite
@@ -31,10 +38,16 @@ runs:
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
+        COST: ${{ inputs.cost-line }}
       run: |
         case "$MODE" in
           all | lint | comment) ;;
           *) echo "::error::mode must be all, lint or comment"; exit 1 ;;
+        esac
+        # A mistyped value would switch the rule off without a word.
+        case "$COST" in
+          true | false) ;;
+          *) echo "::error::cost-line must be true or false"; exit 1 ;;
         esac
 
     - name: Health panel of this run
@@ -76,4 +89,8 @@ runs:
       shell: bash
       env:
         KIT: ${{ github.action_path }}/../..
-      run: python3 "$KIT/scripts/pr_lint.py" --event "$GITHUB_EVENT_PATH"
+        COST: ${{ inputs.cost-line }}
+      run: |
+        cost=()
+        [[ "$COST" == "true" ]] && cost=(--require-cost)
+        python3 "$KIT/scripts/pr_lint.py" --event "$GITHUB_EVENT_PATH" ${cost[@]+"${cost[@]}"}
