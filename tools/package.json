@@ -21,7 +21,7 @@
   },
   "overrides": {
     "linkinator": {
-      "glob": "14.0.6"
+      "glob": "14.0.8"
     },
     "typed-rest-client": {
       "qs": "6.16.2"
